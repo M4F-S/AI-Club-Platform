@@ -16,6 +16,9 @@ export default defineConfig({
     target: 'es2022',
     sourcemap: false,
   },
+  esbuild: {
+    legalComments: 'none',
+  },
   test: {
     environment: 'jsdom',
     globals: true,

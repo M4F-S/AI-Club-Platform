@@ -98,6 +98,62 @@ function serializeAssertionCredential(credential: PublicKeyCredential): Record<s
   };
 }
 
+function normalizePublicKeyCreationOptions(
+  raw: Record<string, unknown>,
+): PublicKeyCredentialCreationOptions {
+  const challenge =
+    typeof raw.challenge === 'string'
+      ? base64UrlToArrayBuffer(raw.challenge)
+      : (raw.challenge as BufferSource);
+
+  const rawUser = (raw.user ?? {}) as Record<string, unknown>;
+  const userId =
+    typeof rawUser.id === 'string'
+      ? base64UrlToArrayBuffer(rawUser.id)
+      : (rawUser.id as BufferSource);
+
+  const excludeCredentials = Array.isArray(raw.excludeCredentials)
+    ? raw.excludeCredentials.map((cred) => {
+        const item = cred as Record<string, unknown>;
+        return {
+          ...item,
+          type: (item.type as PublicKeyCredentialType) || 'public-key',
+          id:
+            typeof item.id === 'string'
+              ? base64UrlToArrayBuffer(item.id)
+              : (item.id as BufferSource),
+        } as PublicKeyCredentialDescriptor;
+      })
+    : undefined;
+
+  return {
+    ...(raw as unknown as PublicKeyCredentialCreationOptions),
+    challenge,
+    user: {
+      ...(rawUser as unknown as PublicKeyCredentialUserEntity),
+      id: userId,
+    },
+    excludeCredentials,
+  };
+}
+
+function serializeAttestationCredential(credential: PublicKeyCredential): Record<string, unknown> {
+  const response = credential.response as AuthenticatorAttestationResponse;
+  const transports =
+    typeof response.getTransports === 'function' ? response.getTransports() : [];
+  return {
+    id: credential.id,
+    rawId: arrayBufferToBase64Url(credential.rawId),
+    type: credential.type,
+    authenticatorAttachment: credential.authenticatorAttachment ?? undefined,
+    response: {
+      clientDataJSON: arrayBufferToBase64Url(response.clientDataJSON),
+      attestationObject: arrayBufferToBase64Url(response.attestationObject),
+      transports,
+    },
+  };
+}
+
 function formatAuthError(err: unknown): string {
   if (err instanceof HubApiError) {
     if (err.status === 429 && err.retryAfter) {
@@ -297,6 +353,59 @@ export class AuthStore {
   async revokeDevice(sessionId: string): Promise<void> {
     await this.client.revokeDevice(sessionId);
     this.devices = this.devices.filter((d) => d.session_id !== sessionId);
+  }
+
+  async registerPasskey(
+    deviceName = 'Browser Passkey',
+  ): Promise<{ ok: boolean; stepUpRequired?: boolean; detail: string }> {
+    this.error = null;
+    if (this.demoMode) {
+      return {
+        ok: true,
+        detail: `Demo Mode: simulated passkey registration for "${deviceName}".`,
+      };
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.credentials ||
+      typeof navigator.credentials.create !== 'function'
+    ) {
+      return {
+        ok: false,
+        detail: 'Passkeys (WebAuthn) are not supported in this browser.',
+      };
+    }
+    try {
+      const optionsRes = await this.client.passkeyRegisterOptions();
+      const publicKey = normalizePublicKeyCreationOptions(optionsRes.options);
+      const rawCredential = await navigator.credentials.create({ publicKey });
+      if (!rawCredential || !(rawCredential instanceof PublicKeyCredential)) {
+        return { ok: false, detail: 'Passkey registration was cancelled.' };
+      }
+      const serialized = serializeAttestationCredential(rawCredential);
+      const verifyRes = await this.client.passkeyRegisterVerify(
+        optionsRes.challenge_id,
+        serialized,
+        deviceName.trim() || 'Passkey',
+      );
+      return {
+        ok: verifyRes.ok,
+        detail: verifyRes.ok
+          ? `Passkey registered (${verifyRes.credential_id.slice(0, 12)}…).`
+          : 'Passkey registration failed.',
+      };
+    } catch (err) {
+      if (err instanceof HubApiError && err.status === 403 && /step[- ]?up|mfa/i.test(err.detail)) {
+        return {
+          ok: false,
+          stepUpRequired: true,
+          detail: 'Step-up MFA verification required to register a passkey.',
+        };
+      }
+      const detail = formatAuthError(err);
+      this.error = detail;
+      return { ok: false, detail };
+    }
   }
 
   async logout(): Promise<void> {
