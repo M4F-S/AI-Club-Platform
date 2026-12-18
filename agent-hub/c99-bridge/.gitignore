@@ -1,0 +1,4 @@
+test_chat_socket
+test_chat_socket_asan
+*.o
+*.dSYM/
