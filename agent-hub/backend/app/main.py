@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.adapters.base import AgentAdapter
+from app.adapters.registry import build_agent_registry
 from app.config import Settings
 from app.db import Database
+from app.routers.agents import router as agents_router
 from app.routers.auth import router as auth_router
+from app.routers.runs import router as runs_router
+from app.services.run_manager import RunManager
 
 STRICT_CSP = (
     "default-src 'self'; "
@@ -49,15 +55,33 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    agent_registry: Mapping[str, AgentAdapter] | None = None,
+) -> FastAPI:
     """Construct configured FastAPI app instance."""
     cfg = settings or Settings.from_env()
     db = Database(cfg.db_path)
+    registry: dict[str, AgentAdapter] = (
+        dict(agent_registry)
+        if agent_registry is not None
+        else build_agent_registry(db, cfg)
+    )
+    run_manager = RunManager(db, registry, cfg)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await application.state.db.init()
-        yield
+        await application.state.run_manager.recover_stale_runs()
+        try:
+            yield
+        finally:
+            await application.state.run_manager.aclose()
+            await asyncio.gather(
+                *(adapter.aclose() for adapter in application.state.agent_registry.values()),
+                return_exceptions=True,
+            )
 
     application = FastAPI(
         title="Sovereign Agent Hub",
@@ -66,9 +90,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.state.settings = cfg
     application.state.db = db
+    application.state.agent_registry = registry
+    application.state.run_manager = run_manager
 
     application.add_middleware(SecurityHeadersMiddleware)
     application.include_router(auth_router)
+    application.include_router(agents_router)
+    application.include_router(runs_router)
 
     @application.get("/api/health")
     async def health() -> dict[str, str]:
