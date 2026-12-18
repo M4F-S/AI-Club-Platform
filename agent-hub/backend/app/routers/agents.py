@@ -144,8 +144,7 @@ async def _resolve_attachments(
 ) -> list[AttachmentRef]:
     resolved: list[AttachmentRef] = []
     seen_ids: set[str] = set()
-    _, probe_visible = adapter.stage_upload_path("probe.bin")
-    allowed_visible_dir = PurePosixPath(probe_visible).parent
+    allowed_visible_dir: PurePosixPath | None = None
 
     if body.upload_ids:
         async with db.connect() as conn:
@@ -192,6 +191,9 @@ async def _resolve_attachments(
                         )
                     resolved.append(_attachment_from_upload_row(row))
                 else:
+                    if allowed_visible_dir is None:
+                        _, probe_visible = adapter.stage_upload_path("probe.bin")
+                        allowed_visible_dir = PurePosixPath(probe_visible).parent
                     if vis_path == allowed_visible_dir or not vis_path.is_relative_to(
                         allowed_visible_dir
                     ):

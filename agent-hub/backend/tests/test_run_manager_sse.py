@@ -54,6 +54,7 @@ class _FakeStreamingAdapter(AgentAdapter):
         self.create_error: Exception | None = None
         self.approvals: list[tuple[str, str, str]] = []
         self.stops: list[str] = []
+        self.stage_upload_calls: list[str] = []
         self.closed = False
 
     async def get_status(self) -> AgentStatus:
@@ -126,6 +127,7 @@ class _FakeStreamingAdapter(AgentAdapter):
         self.stops.append(run_id)
 
     def stage_upload_path(self, filename: str) -> tuple[Path, str]:
+        self.stage_upload_calls.append(filename)
         p = self.spec.host_home / "uploads" / filename
         return p, str(p)
 
@@ -1028,6 +1030,17 @@ async def test_ring_wraparound_post_restart_recovery_and_attachment_guards(
             token = await _login_bearer(client, app.state.db)
             headers = {"Authorization": f"Bearer {token}"}
 
+            # Text-only run and upload_ids run must NOT call adapter.stage_upload_path
+            registry["toy"].stage_upload_calls.clear()
+            text_only_req = await client.post(
+                "/api/agents/toy/sessions/toy-s1/runs",
+                headers=headers,
+                json={"prompt": "pure text prompt"},
+            )
+            assert text_only_req.status_code == 202
+            _ = [ev async for ev in rm.subscribe(text_only_req.json()["run_id"], after_seq=0)]
+            assert registry["toy"].stage_upload_calls == []
+
             # Empty prompt + no attachments -> 400
             empty_req = await client.post(
                 "/api/agents/toy/sessions/toy-s1/runs",
@@ -1036,7 +1049,21 @@ async def test_ring_wraparound_post_restart_recovery_and_attachment_guards(
             )
             assert empty_req.status_code == 400
 
-            # Spoofed attachment path outside staging dir -> 400
+            # Valid upload_id without text prompt -> 202, resolved from DB without stage_upload_path
+            ok_req = await client.post(
+                "/api/agents/toy/sessions/toy-s1/runs",
+                headers=headers,
+                json={"prompt": "", "upload_ids": ["up-ready-1"]},
+            )
+            assert ok_req.status_code == 202
+            ok_run_id = ok_req.json()["run_id"]
+            _ = [ev async for ev in rm.subscribe(ok_run_id, after_seq=0)]
+            assert registry["toy"].stage_upload_calls == []
+            assert len(seen_attachments) == 1
+            assert seen_attachments[0].upload_id == "up-ready-1"
+            assert seen_attachments[0].transcript == "hello world"
+
+            # Spoofed fallback attachment path outside staging dir -> 400 (lazily checks staging dir)
             spoof_req = await client.post(
                 "/api/agents/toy/sessions/toy-s1/runs",
                 headers=headers,
@@ -1052,16 +1079,54 @@ async def test_ring_wraparound_post_restart_recovery_and_attachment_guards(
                 },
             )
             assert spoof_req.status_code == 400
+            assert registry["toy"].stage_upload_calls == ["probe.bin"]
 
-            # Valid upload_id without text prompt -> 202 and AttachmentRef resolved from DB
-            ok_req = await client.post(
-                "/api/agents/toy/sessions/toy-s1/runs",
-                headers=headers,
-                json={"prompt": "", "upload_ids": ["up-ready-1"]},
-            )
-            assert ok_req.status_code == 202
-            ok_run_id = ok_req.json()["run_id"]
-            _ = [ev async for ev in rm.subscribe(ok_run_id, after_seq=0)]
-            assert len(seen_attachments) == 1
-            assert seen_attachments[0].upload_id == "up-ready-1"
-            assert seen_attachments[0].transcript == "hello world"
+
+@pytest.mark.asyncio
+async def test_stream_turn_async_generator_closed_deterministically_on_early_terminal(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        db_path=tmp_path / "hub.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+    )
+    registry = _build_fake_registry(tmp_path)
+    finally_executed = asyncio.Event()
+    retained_streams: list[AsyncIterator[RunStreamEvent]] = []
+
+    class _RetainingStreamAdapter(_FakeStreamingAdapter):
+        def stream_turn(
+            self,
+            session_id: str,
+            prompt: str,
+            attachments: Sequence[AttachmentRef] = (),
+            *,
+            run_id: str | None = None,
+        ) -> AsyncIterator[RunStreamEvent]:
+            del session_id, prompt, attachments, run_id
+
+            async def _gen() -> AsyncIterator[RunStreamEvent]:
+                try:
+                    yield RunStreamEvent("text.delta", {"delta": "hi"})
+                    yield RunStreamEvent("run.completed", {"status": "completed"})
+                    # Unconsumed trailing yield keeps generator suspended unless aclose() is called.
+                    yield RunStreamEvent("text.delta", {"delta": "trailing"})
+                finally:
+                    finally_executed.set()
+
+            gen = _gen()
+            # Retain strong reference so GC cannot finalize the generator implicitly.
+            retained_streams.append(gen)
+            return gen
+
+    registry["toy"] = _RetainingStreamAdapter(registry["toy"].spec)
+    app = create_app(settings, agent_registry=registry)
+
+    async with app.router.lifespan_context(app):
+        rm: RunManager = app.state.run_manager
+        run_id = await rm.start_run("toy", "toy-s1", "early terminal", [])
+        events = [ev async for ev in rm.subscribe(run_id, after_seq=0)]
+        assert [e[1] for e in events] == ["text.delta", "run.completed"]
+        await asyncio.wait_for(finally_executed.wait(), timeout=1.0)
+        assert len(retained_streams) == 1

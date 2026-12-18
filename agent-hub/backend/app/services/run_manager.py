@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import time
@@ -303,52 +304,55 @@ class RunManager:
     ) -> None:
         saw_terminal = False
         try:
-            async for raw_event in adapter.stream_turn(
-                session_id,
-                prompt,
-                attachments,
-                run_id=state.run_id,
-            ):
-                event_type = str(raw_event.event_type or "").strip() or "text.delta"
-                raw_data = (
-                    raw_event.data
-                    if isinstance(raw_event.data, dict)
-                    else {"value": raw_event.data}
+            async with contextlib.aclosing(
+                adapter.stream_turn(
+                    session_id,
+                    prompt,
+                    attachments,
+                    run_id=state.run_id,
                 )
-                clean_data = self._scrub_value(raw_data)
-                if not isinstance(clean_data, dict):
-                    clean_data = {"value": clean_data}
+            ) as stream:
+                async for raw_event in stream:
+                    event_type = str(raw_event.event_type or "").strip() or "text.delta"
+                    raw_data = (
+                        raw_event.data
+                        if isinstance(raw_event.data, dict)
+                        else {"value": raw_event.data}
+                    )
+                    clean_data = self._scrub_value(raw_data)
+                    if not isinstance(clean_data, dict):
+                        clean_data = {"value": clean_data}
 
-                if event_type == "approval.requested":
-                    clean_data.setdefault("run_id", state.run_id)
-                    if state.agent_id == "ops" and clean_data.get("tool") in STEP_UP_TOOLS:
-                        clean_data["requires_step_up"] = True
+                    if event_type == "approval.requested":
+                        clean_data.setdefault("run_id", state.run_id)
+                        if state.agent_id == "ops" and clean_data.get("tool") in STEP_UP_TOOLS:
+                            clean_data["requires_step_up"] = True
 
-                if event_type in _TERMINAL_EVENT_TYPES:
-                    saw_terminal = True
-                    if event_type == "run.completed":
-                        await self._persist_and_publish(
-                            state,
-                            event_type,
-                            clean_data,
-                            terminal_status="completed",
-                        )
-                    else:
-                        err_text = str(
-                            clean_data.get("error")
-                            or clean_data.get("message")
-                            or "run failed"
-                        )
-                        await self._persist_and_publish(
-                            state,
-                            event_type,
-                            clean_data,
-                            terminal_status="failed",
-                            error_text=err_text,
-                        )
-                    return
+                    if event_type in _TERMINAL_EVENT_TYPES:
+                        saw_terminal = True
+                        if event_type == "run.completed":
+                            await self._persist_and_publish(
+                                state,
+                                event_type,
+                                clean_data,
+                                terminal_status="completed",
+                            )
+                        else:
+                            err_text = str(
+                                clean_data.get("error")
+                                or clean_data.get("message")
+                                or "run failed"
+                            )
+                            await self._persist_and_publish(
+                                state,
+                                event_type,
+                                clean_data,
+                                terminal_status="failed",
+                                error_text=err_text,
+                            )
+                        return
 
-                await self._persist_and_publish(state, event_type, clean_data)
+                    await self._persist_and_publish(state, event_type, clean_data)
 
             if not saw_terminal:
                 if state.stop_requested:
