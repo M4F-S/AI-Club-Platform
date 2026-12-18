@@ -11,7 +11,13 @@
   import type { HubClient } from '../lib/api/client';
   import type { ApprovalChoice, AttachmentRef } from '../lib/api/types';
   import { renderSafeMarkdown } from '../lib/markdown';
-  import type { ChatMessage, PendingApproval } from '../lib/stores/chat.svelte';
+  import {
+    resolveImagePreviewUrl,
+    resolvePlayableMediaUrl,
+    resolveVideoPosterUrl,
+    type ChatMessage,
+    type PendingApproval,
+  } from '../lib/stores/chat.svelte';
   import ApprovalCard from './ApprovalCard.svelte';
 
   const WINDOW_STEP = 40;
@@ -124,9 +130,7 @@
     }
   }
 
-  function resolveMediaUrl(att: AttachmentRef): string {
-    if (att.thumbnail_url) return att.thumbnail_url;
-    if (att.image_data_urls && att.image_data_urls.length > 0) return att.image_data_urls[0];
+  function getUploadMediaUrl(att: AttachmentRef): string {
     return client.getUploadPreviewUrl(att.upload_id);
   }
 
@@ -301,15 +305,28 @@
               {#if msg.attachments.length > 0}
                 <div class="message-attachments">
                   {#each msg.attachments as att (att.upload_id)}
-                    {@const mediaUrl = resolveMediaUrl(att)}
+                    {@const uploadUrl = getUploadMediaUrl(att)}
                     <div class="media-card">
                       {#if att.kind === 'image' || att.mime_type.startsWith('image/')}
-                        <img src={mediaUrl} alt={att.filename} loading="lazy" />
+                        <img
+                          src={resolveImagePreviewUrl(att, uploadUrl)}
+                          alt={att.filename}
+                          loading="lazy"
+                        />
                       {:else if att.kind === 'video' || att.mime_type.startsWith('video/')}
                         <!-- svelte-ignore a11y_media_has_caption -->
-                        <video controls preload="metadata" src={mediaUrl}></video>
+                        <video
+                          controls
+                          preload="metadata"
+                          src={resolvePlayableMediaUrl(att, uploadUrl)}
+                          poster={resolveVideoPosterUrl(att)}
+                        ></video>
                       {:else if att.kind === 'audio' || att.mime_type.startsWith('audio/')}
-                        <audio controls preload="metadata" src={mediaUrl}></audio>
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={resolvePlayableMediaUrl(att, uploadUrl)}
+                        ></audio>
                       {:else}
                         <div
                           style="padding: 8px 10px; display: flex; align-items: center; gap: 6px; font-size: 12px;"

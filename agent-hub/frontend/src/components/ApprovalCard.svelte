@@ -12,6 +12,7 @@
 
   let totpCode = $state('');
   let submitting = $state(false);
+  let localError = $state<string | null>(null);
   let remainingSec = $state<number | null>(null);
 
   let formattedArgs = $derived.by(() => {
@@ -56,9 +57,12 @@
   async function decide(choice: ApprovalChoice): Promise<void> {
     if (submitting) return;
     submitting = true;
+    localError = null;
     try {
       await onRespond(choice, approval.requires_step_up ? totpCode.trim() : undefined);
       totpCode = '';
+    } catch (err) {
+      localError = err instanceof Error ? err.message : 'Approval request failed.';
     } finally {
       submitting = false;
     }
@@ -98,6 +102,12 @@
         oninput={handleTotpInput}
         disabled={submitting}
       />
+    </div>
+  {/if}
+
+  {#if localError}
+    <div class="alert-banner" role="alert">
+      <span>{localError}</span>
     </div>
   {/if}
 

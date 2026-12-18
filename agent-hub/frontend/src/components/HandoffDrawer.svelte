@@ -2,6 +2,7 @@
   import { Check, Copy, Download, Eye, FileEdit, PlusCircle, Save, X } from 'lucide-svelte';
   import type { HandoffRecord } from '../lib/api/types';
   import { renderSafeMarkdown } from '../lib/markdown';
+  import { getHandoffSaveLabel } from '../lib/stores/chat.svelte';
 
   interface Props {
     record: HandoffRecord;
@@ -44,8 +45,12 @@
     saving = true;
     savedNotice = false;
     try {
-      await onSave(record.id, draftMarkdown);
-      savedNotice = true;
+      const updated = await onSave(record.id, draftMarkdown);
+      if (updated) {
+        savedNotice = true;
+      }
+    } catch {
+      savedNotice = false;
     } finally {
       saving = false;
     }
@@ -178,7 +183,7 @@
           onclick={handleSave}
         >
           <Save size={14} />
-          <span>{saving ? 'Saving…' : savedNotice ? 'Saved' : 'Save Edits'}</span>
+          <span>{getHandoffSaveLabel(saving, savedNotice, isDirty)}</span>
         </button>
 
         <button type="button" class="btn btn-sm" onclick={handleCopy}>

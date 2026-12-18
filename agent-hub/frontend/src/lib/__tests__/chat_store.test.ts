@@ -4,6 +4,7 @@ import { HubClient } from '../api/client';
 import type {
   AgentInfo,
   ApprovalChoice,
+  AttachmentRef,
   HandoffPhaseEvent,
   HandoffRecord,
   RunEvent,
@@ -12,7 +13,14 @@ import type {
   TokenUsage,
 } from '../api/types';
 import { AuthStore } from '../stores/auth.svelte';
-import { ChatStore } from '../stores/chat.svelte';
+import {
+  ChatStore,
+  canSubmitComposer,
+  getHandoffSaveLabel,
+  resolveImagePreviewUrl,
+  resolvePlayableMediaUrl,
+  resolveVideoPosterUrl,
+} from '../stores/chat.svelte';
 
 function makeUsage(
   contextTokens: number,
@@ -609,6 +617,228 @@ describe('ChatStore', () => {
     expect(assistant?.content).toBe('Partial output before stop');
     expect(assistant?.streaming).toBe(false);
     store.destroy();
+  });
+
+  it('aborted Stream A rejection and stale events never clobber an active Stream B', async () => {
+    const client = createMockClient();
+    const agent = makeAgent('toy');
+    const session = makeSession('sess-race-1', 'toy');
+
+    vi.spyOn(client, 'listAgents').mockResolvedValue([agent]);
+    vi.spyOn(client, 'listSessions').mockResolvedValue([session]);
+    vi.spyOn(client, 'getSessionDetail').mockResolvedValue({
+      agent_id: 'toy',
+      session_id: 'sess-race-1',
+      session,
+      usage: session.usage,
+      transcript: [],
+    });
+
+    let emitA!: (ev: RunEvent) => void;
+    let rejectA!: (err: Error) => void;
+    let enteredA!: () => void;
+    const waitA = new Promise<void>((resolve) => {
+      enteredA = resolve;
+    });
+
+    let emitB!: (ev: RunEvent) => void;
+    let finishB!: () => void;
+    let enteredB!: () => void;
+    const waitB = new Promise<void>((resolve) => {
+      enteredB = resolve;
+    });
+    const streamBDone = new Promise<void>((resolve) => {
+      finishB = resolve;
+    });
+
+    vi.spyOn(client, 'startRun')
+      .mockResolvedValueOnce({
+        run_id: 'run-A',
+        agent_id: 'toy',
+        session_id: 'sess-race-1',
+        status: 'running',
+      })
+      .mockResolvedValueOnce({
+        run_id: 'run-B',
+        agent_id: 'toy',
+        session_id: 'sess-race-1',
+        status: 'running',
+      });
+    vi.spyOn(client, 'stopRun').mockResolvedValue({
+      ok: true,
+      run_id: 'run-A',
+      status: 'cancelled',
+    });
+
+    vi.spyOn(client, 'streamRunEvents').mockImplementation(async (runId, onEvent) => {
+      if (runId === 'run-A') {
+        emitA = onEvent;
+        onEvent({ seq: 1, event: 'run.started', data: { run_id: 'run-A' } });
+        enteredA();
+        await new Promise<void>((_resolve, reject) => {
+          rejectA = reject;
+        });
+        return;
+      }
+      emitB = onEvent;
+      onEvent({ seq: 1, event: 'run.started', data: { run_id: 'run-B' } });
+      enteredB();
+      await streamBDone;
+    });
+
+    const store = new ChatStore(client);
+    await store.loadAgents();
+
+    // Start Stream A, then stop it and immediately start Stream B before A rejects
+    const turnA = store.sendTurn('First prompt');
+    await waitA;
+
+    await store.stopActiveRun();
+    const turnB = store.sendTurn('Second prompt');
+    await waitB;
+
+    expect(store.activeRunId).toBe('run-B');
+    expect(store.activeRunStatus).toBe('streaming');
+
+    // Now stale Stream A fires a late event AND rejects with an error
+    emitA({ seq: 2, event: 'text.delta', data: { delta: 'STALE_A_LEAK' } });
+    emitA({ seq: 3, event: 'run.failed', data: { error: 'stale A exploded' } });
+    rejectA(new Error('network abort on stale stream A'));
+    await turnA;
+
+    // Active Stream B must remain completely unharmed
+    expect(store.activeRunId).toBe('run-B');
+    expect(store.activeRunStatus).toBe('streaming');
+    expect(store.error).toBeNull();
+
+    emitB({ seq: 2, event: 'text.delta', data: { delta: 'Clean output from B' } });
+    emitB({ seq: 3, event: 'run.completed', data: { status: 'completed' } });
+    finishB();
+    await turnB;
+
+    expect(store.activeRunStatus).toBe('idle');
+    expect(store.error).toBeNull();
+    const assistantContents = store.messages
+      .filter((m) => m.role === 'assistant')
+      .map((m) => m.content);
+    expect(assistantContents.join(' ')).not.toContain('STALE_A_LEAK');
+    expect(assistantContents[assistantContents.length - 1]).toBe('Clean output from B');
+    store.destroy();
+  });
+
+  it('out-of-order selectAgent responses do not overwrite a newer selection', async () => {
+    const client = createMockClient();
+    const agentA = makeAgent('toy');
+    const agentB: AgentInfo = { ...makeAgent('belya'), name: 'Belya', active_session_id: 'sess-b' };
+    const sessA = makeSession('sess-a', 'toy');
+    const sessB = makeSession('sess-b', 'belya');
+
+    vi.spyOn(client, 'listAgents').mockResolvedValue([agentA, agentB]);
+
+    let resolveAgentASessions!: (sessions: SessionSummary[]) => void;
+    const agentASessionsPromise = new Promise<SessionSummary[]>((resolve) => {
+      resolveAgentASessions = resolve;
+    });
+
+    vi.spyOn(client, 'listSessions').mockImplementation(async (agentId) => {
+      if (agentId === 'toy') return agentASessionsPromise;
+      return [sessB];
+    });
+    vi.spyOn(client, 'getSessionDetail').mockImplementation(async (agentId, sid) => ({
+      agent_id: agentId,
+      session_id: sid,
+      session: agentId === 'belya' ? sessB : sessA,
+      usage: (agentId === 'belya' ? sessB : sessA).usage,
+      transcript: [
+        {
+          role: 'assistant',
+          content: `Transcript for ${agentId}`,
+          tool_name: null,
+          token_count: 10,
+          timestamp: 1_766_095_200,
+        },
+      ],
+    }));
+
+    const store = new ChatStore(client);
+    store.agents = [agentA, agentB];
+
+    const selectAPromise = store.selectAgent('toy');
+    const selectBPromise = store.selectAgent('belya');
+
+    await selectBPromise;
+    expect(store.activeAgentId).toBe('belya');
+    expect(store.activeSession?.id).toBe('sess-b');
+    expect(store.messages[0]?.content).toBe('Transcript for belya');
+
+    // Now the slow response for 'toy' finally arrives
+    resolveAgentASessions([sessA]);
+    await selectAPromise;
+
+    // Selection must remain on 'belya'
+    expect(store.activeAgentId).toBe('belya');
+    expect(store.activeSession?.id).toBe('sess-b');
+    expect(store.messages[0]?.content).toBe('Transcript for belya');
+    store.destroy();
+  });
+
+  it('pure UI helpers enforce playable media URLs, voice note submit gating, and handoff save label state', () => {
+    const videoAtt: AttachmentRef = {
+      upload_id: 'upl_vid_1',
+      kind: 'video',
+      filename: 'clip.mp4',
+      mime_type: 'video/mp4',
+      agent_visible_path: '/opt/data/uploads/clip.mp4',
+      transcript: '',
+      extracted_text: '',
+      image_data_urls: ['data:image/jpeg;base64,thumb'],
+      thumbnail_url: '/api/uploads/upl_vid_1/thumb.jpg',
+    };
+    const audioAtt: AttachmentRef = {
+      ...videoAtt,
+      upload_id: 'upl_aud_1',
+      kind: 'audio',
+      filename: 'note.webm',
+      mime_type: 'audio/webm',
+    };
+    const previewVid = '/api/uploads/upl_vid_1/preview';
+    const previewAud = '/api/uploads/upl_aud_1/preview';
+
+    // Video/audio playback src must ALWAYS be the upload media endpoint, never an image thumbnail
+    expect(resolvePlayableMediaUrl(videoAtt, previewVid)).toBe(previewVid);
+    expect(resolvePlayableMediaUrl(audioAtt, previewAud)).toBe(previewAud);
+    expect(resolveVideoPosterUrl(videoAtt)).toBe('/api/uploads/upl_vid_1/thumb.jpg');
+    expect(resolveImagePreviewUrl(videoAtt, previewVid)).toBe('/api/uploads/upl_vid_1/thumb.jpg');
+
+    // Voice note submit is gated while processingVoice=true, and succeeds once processingVoice=false
+    expect(
+      canSubmitComposer({
+        disabled: false,
+        isStreaming: false,
+        hasUploading: false,
+        processingVoice: true,
+        hasAgent: true,
+        prompt: '',
+        readyAttachmentCount: 1,
+      }),
+    ).toBe(false);
+    expect(
+      canSubmitComposer({
+        disabled: false,
+        isStreaming: false,
+        hasUploading: false,
+        processingVoice: false,
+        hasAgent: true,
+        prompt: '',
+        readyAttachmentCount: 1,
+      }),
+    ).toBe(true);
+
+    // HandoffDrawer save label never claims "Saved" on failed save or after subsequent edits
+    expect(getHandoffSaveLabel(true, false, true)).toBe('Saving…');
+    expect(getHandoffSaveLabel(false, false, true)).toBe('Save Edits');
+    expect(getHandoffSaveLabel(false, true, false)).toBe('Saved');
+    expect(getHandoffSaveLabel(false, true, true)).toBe('Save Edits');
   });
 
   it('AuthStore enters offline demo mode and tracks authentication cleanly', async () => {

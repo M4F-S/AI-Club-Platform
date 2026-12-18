@@ -87,6 +87,53 @@ export function computeWarningTier(pct: number): TokenWarningTier {
   return 'green';
 }
 
+export function resolveImagePreviewUrl(att: AttachmentRef, uploadPreviewUrl: string): string {
+  if (att.thumbnail_url) return att.thumbnail_url;
+  if (att.image_data_urls && att.image_data_urls.length > 0) return att.image_data_urls[0];
+  return uploadPreviewUrl;
+}
+
+export function resolveVideoPosterUrl(att: AttachmentRef): string | undefined {
+  if (att.thumbnail_url) return att.thumbnail_url;
+  if (att.image_data_urls && att.image_data_urls.length > 0) return att.image_data_urls[0];
+  return undefined;
+}
+
+export function resolvePlayableMediaUrl(_att: AttachmentRef, uploadPreviewUrl: string): string {
+  return uploadPreviewUrl;
+}
+
+export function getHandoffSaveLabel(
+  saving: boolean,
+  savedNotice: boolean,
+  isDirty: boolean,
+): string {
+  if (saving) return 'Saving…';
+  if (savedNotice && !isDirty) return 'Saved';
+  return 'Save Edits';
+}
+
+export interface ComposerSubmitCheck {
+  disabled: boolean;
+  isStreaming: boolean;
+  hasUploading: boolean;
+  processingVoice: boolean;
+  hasAgent: boolean;
+  prompt: string;
+  readyAttachmentCount: number;
+}
+
+export function canSubmitComposer(state: ComposerSubmitCheck): boolean {
+  return (
+    !state.disabled &&
+    !state.isStreaming &&
+    !state.hasUploading &&
+    !state.processingVoice &&
+    state.hasAgent &&
+    (state.prompt.trim().length > 0 || state.readyAttachmentCount > 0)
+  );
+}
+
 export function buildTokenUsageView(
   usage?: Partial<TokenUsage> | null,
   fallbackLimit = DEFAULT_CONTEXT_LIMIT,
@@ -189,6 +236,7 @@ export class ChatStore {
   // Batching diagnostics & internal buffers
   private msgSeq = 1;
   private toolSeq = 1;
+  private selectionSeq = 0;
   private streamingMessageId: string | null = null;
   private pendingTextDelta = '';
   private pendingThinkingDelta = '';
@@ -262,6 +310,7 @@ export class ChatStore {
   }
 
   async selectAgent(agentId: string): Promise<void> {
+    const seq = ++this.selectionSeq;
     this.cancelLocalStream();
     this.activeAgentId = agentId;
     this.handoffProgress = null;
@@ -272,6 +321,7 @@ export class ChatStore {
       const sessions = await this.client.listSessions(agentId, {
         includeArchived: this.includeArchivedSessions,
       });
+      if (seq !== this.selectionSeq) return;
       this.sessions = sessions;
 
       const agent = this.agents.find((a) => a.id === agentId);
@@ -281,31 +331,41 @@ export class ChatStore {
           : sessions[0]?.id;
 
       if (preferredId) {
-        await this.selectSession(preferredId);
+        await this.loadSessionDetail(agentId, preferredId, seq);
       } else {
         const created = await this.client.createSession(agentId, '');
+        if (seq !== this.selectionSeq) return;
         this.sessions = [created];
         this.activeSession = created;
         this.messages = [];
         this.tokenUsage = buildTokenUsageView(created.usage, agent?.context_limit);
       }
 
+      if (seq !== this.selectionSeq) return;
       // Load recent handoffs in the background without blocking chat
       void this.refreshHandoffs(agentId);
     } catch (err) {
-      this.error = formatError(err);
+      if (seq === this.selectionSeq) {
+        this.error = formatError(err);
+      }
     } finally {
-      this.loadingSession = false;
+      if (seq === this.selectionSeq) {
+        this.loadingSession = false;
+      }
     }
   }
 
   async toggleArchivedSessions(includeArchived: boolean): Promise<void> {
     this.includeArchivedSessions = includeArchived;
     if (!this.activeAgentId) return;
+    const targetAgent = this.activeAgentId;
     try {
-      this.sessions = await this.client.listSessions(this.activeAgentId, {
+      const sessions = await this.client.listSessions(targetAgent, {
         includeArchived,
       });
+      if (this.activeAgentId === targetAgent) {
+        this.sessions = sessions;
+      }
     } catch (err) {
       this.error = formatError(err);
     }
@@ -327,36 +387,52 @@ export class ChatStore {
 
   async selectSession(sessionId: string): Promise<void> {
     if (!this.activeAgentId) return;
+    const seq = ++this.selectionSeq;
+    const agentId = this.activeAgentId;
     this.cancelLocalStream();
     this.loadingSession = true;
     this.error = null;
 
     try {
-      const detail = await this.client.getSessionDetail(this.activeAgentId, sessionId);
-      const existing = this.sessions.find((s) => s.id === sessionId) ?? null;
-      const resolvedSession: SessionSummary = detail.session ??
-        existing ?? {
-          id: sessionId,
-          agent_id: this.activeAgentId,
-          title: sessionId,
-          parent_session_id: null,
-          updated_at: Math.floor(Date.now() / 1000),
-          message_count: detail.transcript.length,
-          archived: false,
-          usage: detail.usage,
-        };
-
-      this.activeSession = resolvedSession;
-      this.messages = this.transcriptToMessages(detail.transcript);
-      this.tokenUsage = buildTokenUsageView(detail.usage, this.getContextLimit());
-      this.pendingApproval = null;
-      this.activeRunStatus = 'idle';
-      this.activeRunId = null;
+      await this.loadSessionDetail(agentId, sessionId, seq);
     } catch (err) {
-      this.error = formatError(err);
+      if (seq === this.selectionSeq) {
+        this.error = formatError(err);
+      }
     } finally {
-      this.loadingSession = false;
+      if (seq === this.selectionSeq) {
+        this.loadingSession = false;
+      }
     }
+  }
+
+  private async loadSessionDetail(
+    agentId: string,
+    sessionId: string,
+    seq: number,
+  ): Promise<void> {
+    const detail = await this.client.getSessionDetail(agentId, sessionId);
+    if (seq !== this.selectionSeq) return;
+
+    const existing = this.sessions.find((s) => s.id === sessionId) ?? null;
+    const resolvedSession: SessionSummary = detail.session ??
+      existing ?? {
+        id: sessionId,
+        agent_id: agentId,
+        title: sessionId,
+        parent_session_id: null,
+        updated_at: Math.floor(Date.now() / 1000),
+        message_count: detail.transcript.length,
+        archived: false,
+        usage: detail.usage,
+      };
+
+    this.activeSession = resolvedSession;
+    this.messages = this.transcriptToMessages(detail.transcript);
+    this.tokenUsage = buildTokenUsageView(detail.usage, this.getContextLimit());
+    this.pendingApproval = null;
+    this.activeRunStatus = 'idle';
+    this.activeRunId = null;
   }
 
   async openParentSession(): Promise<void> {
@@ -380,14 +456,13 @@ export class ChatStore {
     parentSessionId: string | null = null,
   ): Promise<SessionSummary | null> {
     if (!this.activeAgentId) return null;
+    const seq = ++this.selectionSeq;
+    const agentId = this.activeAgentId;
     this.cancelLocalStream();
     this.error = null;
     try {
-      const created = await this.client.createSession(
-        this.activeAgentId,
-        title,
-        parentSessionId,
-      );
+      const created = await this.client.createSession(agentId, title, parentSessionId);
+      if (seq !== this.selectionSeq) return created;
       this.sessions = [created, ...this.sessions.filter((s) => s.id !== created.id)];
       this.activeSession = created;
       this.messages = [];
@@ -396,7 +471,9 @@ export class ChatStore {
       this.handoffProgress = null;
       return created;
     } catch (err) {
-      this.error = formatError(err);
+      if (seq === this.selectionSeq) {
+        this.error = formatError(err);
+      }
       return null;
     }
   }
@@ -484,6 +561,7 @@ export class ChatStore {
 
     const agentId = this.activeAgentId;
     const sessionId = this.activeSession.id;
+    const turnSelectionSeq = this.selectionSeq;
     this.error = null;
     this.pendingApproval = null;
     this.activeRunStatus = 'starting';
@@ -523,8 +601,15 @@ export class ChatStore {
         upload_ids: attachments.length > 0 ? attachments.map((a) => a.upload_id) : undefined,
       });
 
+      if (turnSelectionSeq !== this.selectionSeq) {
+        return;
+      }
+
       await this.attachRunStream(started.run_id, assistantId);
     } catch (err) {
+      if (turnSelectionSeq !== this.selectionSeq) {
+        return;
+      }
       this.flushBufferedDeltasImmediate();
       const errMsg = formatError(err);
       this.error = errMsg;
@@ -566,6 +651,9 @@ export class ChatStore {
       await this.client.streamRunEvents(
         runId,
         (ev) => {
+          if (controller.signal.aborted || this.runAbortController !== controller) {
+            return;
+          }
           if (ev.event === 'run.failed') {
             streamFailed = true;
           }
@@ -573,12 +661,21 @@ export class ChatStore {
         },
         { signal: controller.signal },
       );
-      this.flushBufferedDeltasImmediate();
-      this.finalizeAssistantMessage(assistantId);
-      if (!streamFailed) {
-        this.activeRunStatus = 'idle';
+      if (this.runAbortController === controller) {
+        this.flushBufferedDeltasImmediate();
+        this.finalizeAssistantMessage(assistantId);
+        if (!streamFailed) {
+          this.activeRunStatus = 'idle';
+        }
+      } else {
+        this.finalizeAssistantMessage(assistantId);
       }
     } catch (err) {
+      if (this.runAbortController !== controller) {
+        // Stale/aborted stream superseded by a newer run or session switch; never clobber live state.
+        this.finalizeAssistantMessage(assistantId);
+        return;
+      }
       this.flushBufferedDeltasImmediate();
       if (controller.signal.aborted) {
         this.finalizeAssistantMessage(assistantId);
@@ -593,10 +690,10 @@ export class ChatStore {
       if (this.runAbortController === controller) {
         this.runAbortController = null;
       }
-      if (this.activeRunId === runId) {
+      if (this.activeRunId === runId && this.runAbortController === null) {
         this.activeRunId = null;
       }
-      if (this.streamingMessageId === assistantId) {
+      if (this.streamingMessageId === assistantId && this.runAbortController === null) {
         this.streamingMessageId = null;
       }
     }
@@ -983,6 +1080,7 @@ export class ChatStore {
       const parentId = finalEvent.parent_session_id ?? sourceSessionId;
 
       if (newSessionId) {
+        this.selectionSeq += 1;
         const refreshed = await this.client.listSessions(agentId, {
           includeArchived: this.includeArchivedSessions,
         });

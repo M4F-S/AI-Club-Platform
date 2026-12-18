@@ -3,6 +3,7 @@
   import type { HubClient } from '../lib/api/client';
   import type { AttachmentRef } from '../lib/api/types';
   import { getPlatform, type AudioRecordingHandle } from '../lib/platform';
+  import { canSubmitComposer } from '../lib/stores/chat.svelte';
 
   interface UploadItem {
     localId: string;
@@ -52,12 +53,15 @@
   );
   let hasUploading = $derived(uploads.some((u) => u.status === 'uploading'));
   let canSend = $derived(
-    !disabled &&
-      !isStreaming &&
-      !hasUploading &&
-      !processingVoice &&
-      Boolean(agentId) &&
-      (prompt.trim().length > 0 || readyAttachments.length > 0),
+    canSubmitComposer({
+      disabled,
+      isStreaming,
+      hasUploading,
+      processingVoice,
+      hasAgent: Boolean(agentId),
+      prompt,
+      readyAttachmentCount: readyAttachments.length,
+    }),
   );
 
   $effect(() => {
@@ -248,7 +252,8 @@
       } else {
         const uploaded = await uploadBlob(recorded.blob, recorded.filename);
         if (uploaded && prompt.trim() === '' && uploads.every((u) => u.status === 'ready')) {
-          await handleSubmit();
+          processingVoice = false;
+          await submitPrompt(true);
         }
       }
     } catch (err) {
@@ -259,8 +264,17 @@
     }
   }
 
-  async function handleSubmit(): Promise<void> {
-    if (!canSend) return;
+  async function submitPrompt(bypassVoiceLock = false): Promise<void> {
+    const allowed = canSubmitComposer({
+      disabled,
+      isStreaming,
+      hasUploading,
+      processingVoice: bypassVoiceLock ? false : processingVoice,
+      hasAgent: Boolean(agentId),
+      prompt,
+      readyAttachmentCount: readyAttachments.length,
+    });
+    if (!allowed) return;
     const textToSend = prompt.trim();
     const attachmentsToSend = [...readyAttachments];
     prompt = '';
@@ -270,6 +284,10 @@
     }
     await getPlatform().hapticTap('light');
     await onSend(textToSend, attachmentsToSend);
+  }
+
+  async function handleSubmit(): Promise<void> {
+    await submitPrompt(false);
   }
 
   function handleKeydown(event: KeyboardEvent): void {
