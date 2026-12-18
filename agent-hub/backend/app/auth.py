@@ -79,14 +79,17 @@ def extract_client_ip(request: Request, settings: Settings) -> str:
     """Extract client IP, trusting proxy headers only from configured proxy peers."""
     peer_host = request.client.host if request.client else "unknown"
     if peer_host in settings.trusted_proxy_ips:
-        forwarded_for = request.headers.get("x-forwarded-for", "")
-        if forwarded_for:
-            first_hop = forwarded_for.split(",")[0].strip()
-            if first_hop:
-                return first_hop
         real_ip = request.headers.get("x-real-ip", "").strip()
         if real_ip:
             return real_ip
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        if forwarded_for:
+            hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+            for hop in reversed(hops):
+                if hop not in settings.trusted_proxy_ips:
+                    return hop
+            if hops:
+                return hops[0]
     return peer_host
 
 

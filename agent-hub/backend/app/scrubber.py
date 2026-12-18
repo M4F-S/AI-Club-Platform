@@ -9,13 +9,13 @@ REDACTED = "[REDACTED]"
 
 # Order specific provider prefixes before generic patterns so full keys are matched cleanly.
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"sk-or-v1-[A-Fa-f0-9]{48,}"),
-    re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{32,}"),
-    re.compile(r"oc_sk_[A-Za-z0-9_]{24,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{30,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"),
-    re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-or-v1-[A-Fa-f0-9]{48,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-)?[A-Za-z0-9_-]{32,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])oc_sk_[A-Za-z0-9_]{24,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{30,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{30,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9])\d{8,11}:[A-Za-z0-9_-]{35,}(?![A-Za-z0-9_-])"),
 )
 

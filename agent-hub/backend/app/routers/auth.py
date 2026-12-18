@@ -302,6 +302,30 @@ async def step_up(
     client_ip = extract_client_ip(request, settings)
 
     async with db.connect() as conn:
+        if await is_locked_out(
+            conn,
+            username=principal.username,
+            ip_address=client_ip,
+            settings=settings,
+            now=now,
+        ):
+            await record_audit(
+                conn,
+                "auth.step_up_lockout",
+                user_id=principal.user_id,
+                username=principal.username,
+                target=principal.session_id,
+                ip_address=client_ip,
+                status_label="blocked",
+                now=now,
+            )
+            await conn.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed MFA attempts. Try again later.",
+                headers={"Retry-After": str(settings.lockout_window_seconds)},
+            )
+
         user_row = await (
             await conn.execute(
                 "SELECT totp_secret FROM users WHERE id = ? AND is_active = 1",
@@ -311,6 +335,14 @@ async def step_up(
         if user_row is None or not verify_totp(
             str(user_row["totp_secret"]), body.totp_code
         ):
+            await record_login_attempt(
+                conn,
+                username=principal.username,
+                ip_address=client_ip,
+                succeeded=False,
+                reason="step_up_invalid_totp",
+                now=now,
+            )
             await record_audit(
                 conn,
                 "auth.step_up_failed",
@@ -327,6 +359,14 @@ async def step_up(
                 detail="Invalid TOTP code",
             )
 
+        await record_login_attempt(
+            conn,
+            username=principal.username,
+            ip_address=client_ip,
+            succeeded=True,
+            reason="step_up_totp",
+            now=now,
+        )
         await conn.execute(
             "UPDATE auth_sessions SET last_mfa_at = ? WHERE id = ?",
             (now, principal.session_id),
@@ -641,7 +681,7 @@ async def passkey_login_options(
         options = generate_authentication_options(
             rp_id=settings.rp_id,
             allow_credentials=allow_creds,
-            user_verification=UserVerificationRequirement.PREFERRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
         )
         challenge_id = uuid.uuid4().hex
         challenge_b64 = bytes_to_base64url(options.challenge)
@@ -754,6 +794,7 @@ async def passkey_login_verify(
                 expected_rp_id=settings.rp_id,
                 credential_public_key=bytes(cred_row["public_key"]),
                 credential_current_sign_count=int(cred_row["sign_count"]),
+                require_user_verification=True,
             )
         except (WebAuthnException, ValueError, KeyError, TypeError) as exc:
             await record_login_attempt(

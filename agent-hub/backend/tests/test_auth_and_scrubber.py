@@ -10,7 +10,7 @@ import pyotp
 import pytest
 from fastapi import HTTPException
 
-from app.auth import Principal, require_step_up
+from app.auth import Principal, extract_client_ip, require_step_up
 from app.config import Settings
 from app.db import Database
 from app.main import create_app
@@ -44,6 +44,34 @@ def test_scrub_secrets_redacts_provider_and_env_tokens():
     assert "ghp_" not in more_cleaned
     assert "AKIAIOSFODNN7EXAMPLE" not in more_cleaned
     assert more_cleaned.count("[REDACTED]") == 4
+
+
+def test_scrub_secrets_preserves_hyphenated_identifiers():
+    slugs = [
+        "task-manager-worker-service-configuration-v2",
+        "disk-usage-monitoring-prometheus-exporter",
+        "flask-session-persistence-middleware-extension",
+        "mask-sensitive-configuration-values-correctly",
+        "kiosk-terminal-authentication-daemon-service",
+        "desk-booking-calendar-synchronization-worker",
+        "risk-assessment-pipeline-aggregation-module",
+        "ask-approval-prompt-confirmation-handler-v1",
+        "service-sk-something-long-hyphenated-identifier-slug",
+        "prefix-AKIAIOSFODNN7EXAMPLE-suffix",
+    ]
+    raw = " ".join(slugs)
+    assert scrub_secrets(raw) == raw
+
+    mixed = (
+        "deploy task-manager-worker-service-configuration-v2 "
+        "with key=sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx "
+        "on disk-usage-monitoring-prometheus-exporter"
+    )
+    cleaned = scrub_secrets(mixed)
+    assert "task-manager-worker-service-configuration-v2" in cleaned
+    assert "disk-usage-monitoring-prometheus-exporter" in cleaned
+    assert "sk-proj-" not in cleaned
+    assert "[REDACTED]" in cleaned
 
 
 @pytest.mark.asyncio
@@ -557,10 +585,14 @@ async def test_webauthn_passkey_registration_and_login_flow(tmp_path):
             json={"username": "admin"},
         )
         assert auth_opts.status_code == 200
+        assert auth_opts.json()["options"]["userVerification"] == "required"
         login_challenge_id = auth_opts.json()["challenge_id"]
 
         fake_verified_auth = SimpleNamespace(new_sign_count=2)
-        with patch("app.routers.auth.verify_authentication_response", return_value=fake_verified_auth):
+        with patch(
+            "app.routers.auth.verify_authentication_response",
+            return_value=fake_verified_auth,
+        ) as mock_verify_auth:
             auth_verify = await pk_client.post(
                 "/api/auth/passkeys/login/verify",
                 json={
@@ -571,9 +603,135 @@ async def test_webauthn_passkey_registration_and_login_flow(tmp_path):
                 },
             )
         assert auth_verify.status_code == 200
+        assert mock_verify_auth.call_args.kwargs["require_user_verification"] is True
         token = auth_verify.json()["access_token"]
         me = await pk_client.get(
             "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
         )
         assert me.status_code == 200
         assert me.json()["username"] == "admin"
+
+
+@pytest.mark.asyncio
+async def test_step_up_lockout_triggers_after_five_failures(tmp_path):
+    settings = Settings(
+        db_path=tmp_path / "hub.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+    )
+    app = create_app(settings)
+    await app.state.db.init()
+    secret = pyotp.random_base32()
+    await seed_admin_user(app.state.db, "admin", "super-secret-pw!", totp_secret=secret)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        login = await client.post(
+            "/api/auth/login",
+            json={
+                "username": "admin",
+                "password": "super-secret-pw!",
+                "totp_code": pyotp.TOTP(secret).now(),
+                "client_type": "web",
+            },
+        )
+        assert login.status_code == 200
+        csrf = login.json()["csrf_token"]
+
+        for _ in range(5):
+            bad_step = await client.post(
+                "/api/auth/step-up",
+                headers={"X-CSRF-Token": csrf},
+                json={"totp_code": "000000"},
+            )
+            assert bad_step.status_code == 401
+
+        locked_step = await client.post(
+            "/api/auth/step-up",
+            headers={"X-CSRF-Token": csrf},
+            json={"totp_code": pyotp.TOTP(secret).now()},
+        )
+        assert locked_step.status_code == 429
+        assert locked_step.headers.get("retry-after") == "900"
+
+        async with app.state.db.connect() as conn:
+            audit_rows = await (
+                await conn.execute(
+                    "SELECT action, status FROM audit_log WHERE action = 'auth.step_up_lockout'"
+                )
+            ).fetchall()
+        assert len(audit_rows) >= 1
+
+
+@pytest.mark.asyncio
+async def test_extract_client_ip_handles_trusted_proxies_and_spoofed_xff(tmp_path):
+    settings = Settings(
+        db_path=tmp_path / "hub.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+        trusted_proxy_ips=("127.0.0.1", "172.16.2.1"),
+    )
+
+    def _fake_request(peer_ip: str, headers: dict[str, str]):
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_ip),
+            headers={k.lower(): v for k, v in headers.items()},
+        )
+
+    # Untrusted peer cannot spoof X-Real-IP or X-Forwarded-For
+    untrusted = _fake_request(
+        "203.0.113.50",
+        {"X-Real-IP": "10.0.0.1", "X-Forwarded-For": "10.0.0.2, 10.0.0.3"},
+    )
+    assert extract_client_ip(untrusted, settings) == "203.0.113.50"
+
+    # Trusted proxy prefers X-Real-IP over X-Forwarded-For
+    with_real_ip = _fake_request(
+        "172.16.2.1",
+        {"X-Real-IP": "198.51.100.42", "X-Forwarded-For": "1.1.1.1, 2.2.2.2"},
+    )
+    assert extract_client_ip(with_real_ip, settings) == "198.51.100.42"
+
+    # Trusted proxy without X-Real-IP selects rightmost untrusted hop from X-Forwarded-For
+    with_xff = _fake_request(
+        "172.16.2.1",
+        {"X-Forwarded-For": "1.1.1.1, 198.51.100.77, 172.16.2.1"},
+    )
+    assert extract_client_ip(with_xff, settings) == "198.51.100.77"
+
+    # End-to-end lockout cannot be bypassed by rotating spoofed leftmost XFF hops
+    app = create_app(settings)
+    await app.state.db.init()
+    secret = pyotp.random_base32()
+    await seed_admin_user(app.state.db, "admin", "super-secret-pw!", totp_secret=secret)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        for idx in range(5):
+            resp = await client.post(
+                "/api/auth/login",
+                headers={"X-Forwarded-For": f"10.0.0.{idx + 1}, 203.0.113.55"},
+                json={
+                    "username": f"attacker_{idx}",
+                    "password": "wrong",
+                    "totp_code": "000000",
+                },
+            )
+            assert resp.status_code == 401
+
+        blocked = await client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "10.0.0.99, 203.0.113.55"},
+            json={
+                "username": "admin",
+                "password": "super-secret-pw!",
+                "totp_code": pyotp.TOTP(secret).now(),
+            },
+        )
+        assert blocked.status_code == 429
+
+    async with app.state.db.connect() as conn:
+        rows = await (
+            await conn.execute("SELECT DISTINCT ip_address FROM login_attempts")
+        ).fetchall()
+    assert {r["ip_address"] for r in rows} == {"203.0.113.55"}
