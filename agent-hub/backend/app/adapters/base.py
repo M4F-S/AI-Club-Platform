@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -70,6 +72,47 @@ def sanitize_upload_filename(filename: str) -> str:
         else:
             safe = safe[:180]
     return safe
+
+
+def coerce_timestamp(value: Any) -> float:
+    """Convert numeric epoch or ISO-8601 timestamps into UTC epoch seconds."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        iso = text.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def format_attachments_text(prompt: str, attachments: Sequence["AttachmentRef"]) -> str:
+    """Render prompt + structured `<attachment>` blocks for text-oriented adapters."""
+    if not attachments:
+        return prompt
+
+    sections: list[str] = [prompt] if prompt else []
+    for att in attachments:
+        safe_name = html.escape(att.filename, quote=True)
+        safe_type = html.escape(att.mime_type, quote=True)
+        safe_path = html.escape(att.agent_visible_path, quote=True)
+        lines = [f'<attachment name="{safe_name}" type="{safe_type}" path="{safe_path}">']
+        if att.transcript:
+            lines.append(f"<transcript>\n{att.transcript}\n</transcript>")
+        if att.extracted_text:
+            lines.append(f"<extracted_text>\n{att.extracted_text}\n</extracted_text>")
+        lines.append("</attachment>")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
 
 
 @dataclass

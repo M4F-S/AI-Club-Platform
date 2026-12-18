@@ -13,9 +13,12 @@ from app.adapters.base import (
     SessionSummary,
     TokenUsage,
     TranscriptTurn,
+    coerce_timestamp,
+    format_attachments_text,
     sanitize_upload_filename,
     validate_approval_choice,
 )
+from app.adapters.c99_socket import C99SocketAdapter
 from app.adapters.hermes import (
     HERMES_CONTAINER_NAMES,
     HermesAdapter,
@@ -24,10 +27,25 @@ from app.adapters.hermes import (
     docker_pid_resolver,
     load_hermes_api_key,
 )
+from app.adapters.ops_copilot import (
+    ALL_OPS_AGENT_IDS,
+    ALLOWED_CRON_ACTIONS,
+    ALLOWED_HERMES_CRON_AGENTS,
+    ALLOWED_RESTART_AGENTS,
+    OP_TOOL_SCHEMAS,
+    OpsCopilotAdapter,
+    validate_ops_tool_call,
+)
+from app.adapters.registry import build_agent_registry
 
 __all__ = [
+    "ALL_OPS_AGENT_IDS",
+    "ALLOWED_CRON_ACTIONS",
+    "ALLOWED_HERMES_CRON_AGENTS",
+    "ALLOWED_RESTART_AGENTS",
     "APPROVAL_CHOICES",
     "HERMES_CONTAINER_NAMES",
+    "OP_TOOL_SCHEMAS",
     "RUN_EVENT_TYPES",
     "AgentAdapter",
     "AgentOfflineError",
@@ -35,15 +53,21 @@ __all__ = [
     "AgentStatus",
     "AgentUpstreamError",
     "AttachmentRef",
+    "C99SocketAdapter",
     "HermesAdapter",
     "HermesNetnsTransport",
     "NetnsLoopbackDialer",
+    "OpsCopilotAdapter",
     "RunStreamEvent",
     "SessionSummary",
     "TokenUsage",
     "TranscriptTurn",
+    "build_agent_registry",
+    "coerce_timestamp",
     "docker_pid_resolver",
+    "format_attachments_text",
     "load_hermes_api_key",
     "sanitize_upload_filename",
     "validate_approval_choice",
+    "validate_ops_tool_call",
 ]
