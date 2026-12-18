@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from aiohttp import web
 
@@ -707,3 +708,124 @@ def test_load_hermes_api_key(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert load_hermes_api_key(tmp_path) == "my-secret-123"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_poll_timeout_and_protocol_error_do_not_abort_active_sse(
+    tmp_path: Path,
+) -> None:
+    _write_env(tmp_path, key="secret-key")
+    sse_first_chunk_sent = asyncio.Event()
+    release_sse = asyncio.Event()
+    slow_handler_done = asyncio.Event()
+    poll_attempt = 0
+
+    app = web.Application()
+
+    async def start_run(_req: web.Request) -> web.Response:
+        return web.json_response({"run_id": "run-live-1"}, status=202)
+
+    async def stream_events(req: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+        await resp.write(b'event: thinking.delta\ndata: {"delta": "working"}\n\n')
+        sse_first_chunk_sent.set()
+        await asyncio.wait_for(release_sse.wait(), timeout=5.0)
+        await resp.write(b'event: text.delta\ndata: {"delta": "all good"}\n\n')
+        await resp.write(b'event: run.completed\ndata: {"status": "completed"}\n\n')
+        await resp.write_eof()
+        return resp
+
+    async def list_sessions_flaky(req: web.Request) -> web.Response:
+        nonlocal poll_attempt
+        poll_attempt += 1
+        if poll_attempt == 1:
+            # Occupies the 2nd pool slot past read=0.15s & pool=0.05s -> triggers both ReadTimeout and PoolTimeout
+            try:
+                await asyncio.sleep(0.35)
+            finally:
+                slow_handler_done.set()
+            return web.json_response({"sessions": []})
+        if poll_attempt == 2:
+            # Drop TCP connection before response headers -> real httpx.RemoteProtocolError
+            assert req.transport is not None
+            req.transport.close()
+            await asyncio.sleep(0.05)
+            return web.Response(status=200)
+        return web.json_response({"sessions": [{"id": "sess-1", "title": "Recovered"}]})
+
+    app.router.add_post("/v1/runs", start_run)
+    app.router.add_get("/v1/runs/{run_id}/events", stream_events)
+    app.router.add_get("/api/sessions", list_sessions_flaky)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = int(site._server.sockets[0].getsockname()[1])
+
+    resolve_count = 0
+
+    def pid_resolver(_name: str) -> int:
+        nonlocal resolve_count
+        resolve_count += 1
+        return 2222
+
+    adapter = HermesAdapter(
+        spec=_make_spec(tmp_path),
+        pid_resolver=pid_resolver,
+        dialer=lambda _pid, _port: _connect_local(port),
+        request_timeout=httpx.Timeout(connect=5.0, read=0.15, write=5.0, pool=0.05),
+        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
+    )
+    sse_task: asyncio.Task[list[RunStreamEvent]] | None = None
+    try:
+        async def consume_sse() -> list[RunStreamEvent]:
+            return [ev async for ev in adapter.stream_turn("sess-1", "stream please")]
+
+        sse_task = asyncio.create_task(consume_sse())
+        await asyncio.wait_for(sse_first_chunk_sent.wait(), timeout=5.0)
+        assert resolve_count == 1
+        assert adapter._transport.cached_pid == 2222
+
+        # 1) Concurrent ReadTimeout + PoolTimeout on polls must NOT invalidate PID or kill active SSE stream
+        poll_1 = asyncio.create_task(adapter.list_sessions())
+        await asyncio.sleep(0.01)
+        poll_2 = asyncio.create_task(adapter.list_sessions())
+        timeout_results = await asyncio.gather(poll_1, poll_2, return_exceptions=True)
+        for res in timeout_results:
+            assert isinstance(res, AgentUpstreamError)
+            assert res.status_code == 504
+        assert adapter._transport.cached_pid == 2222
+        assert resolve_count == 1
+
+        # Ensure the timed-out server handler finishes before testing RemoteProtocolError
+        await asyncio.wait_for(slow_handler_done.wait(), timeout=5.0)
+
+        # Verify compare-and-invalidate does not wipe a newer PID refreshed concurrently
+        adapter._invalidate_observed_pid(1111)
+        assert adapter._transport.cached_pid == 2222
+
+        # 2) Concurrent RemoteProtocolError on poll retries once cleanly and does NOT kill active SSE
+        recovered = await adapter.list_sessions()
+        assert len(recovered) == 1
+        assert recovered[0].title == "Recovered"
+        assert resolve_count == 2
+
+        # 3) Release active SSE stream and confirm it finishes completely intact
+        release_sse.set()
+        events = await asyncio.wait_for(sse_task, timeout=5.0)
+        assert [e.event_type for e in events] == [
+            "thinking.delta",
+            "text.delta",
+            "run.completed",
+        ]
+        assert events[1].data["delta"] == "all good"
+    finally:
+        release_sse.set()
+        if sse_task is not None and not sse_task.done():
+            sse_task.cancel()
+            await asyncio.gather(sse_task, return_exceptions=True)
+        await adapter.aclose()
+        await runner.cleanup()

@@ -540,10 +540,6 @@ class HermesNetnsTransport(httpx.AsyncBaseTransport):
             self._cached_pid = None
             return await self._query_and_cache_pid_locked()
 
-    async def reset_pool(self) -> None:
-        """Close all pooled connections (e.g., after detecting a container restart)."""
-        await self._pool.aclose()
-
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         assert isinstance(request.stream, httpx.AsyncByteStream)
         core_req = httpcore.Request(
@@ -590,6 +586,8 @@ class HermesAdapter(AgentAdapter):
         *,
         api_key: str | None = None,
         port: int = HERMES_API_PORT,
+        request_timeout: httpx.Timeout | float | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self.spec = spec
         self._explicit_api_key = api_key
@@ -600,11 +598,19 @@ class HermesAdapter(AgentAdapter):
             container_target=spec.container_name or spec.id,
             pid_resolver=pid_resolver or docker_pid_resolver,
             dialer=self._netns_dialer,
+            limits=limits
+            if limits is not None
+            else httpx.Limits(max_connections=20, max_keepalive_connections=4),
+        )
+        timeout = (
+            request_timeout
+            if request_timeout is not None
+            else httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
         )
         self._client = httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{self._port}",
             transport=self._transport,
-            timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+            timeout=timeout,
         )
         self._run_id_map: OrderedDict[str, str] = OrderedDict()
 
@@ -624,6 +630,11 @@ class HermesAdapter(AgentAdapter):
     def _state_db_uri(self) -> str:
         return f"{self._state_db_path().resolve().as_uri()}?mode=ro"
 
+    def _invalidate_observed_pid(self, observed_pid: int | None) -> None:
+        stale_pid = observed_pid if observed_pid is not None else self._transport.cached_pid
+        if stale_pid is not None:
+            self._transport.invalidate_pid(stale_pid=stale_pid)
+
     async def _request(
         self,
         method: str,
@@ -634,6 +645,7 @@ class HermesAdapter(AgentAdapter):
     ) -> httpx.Response:
         merged_headers = {**self._auth_headers(), **(headers or {})}
         for attempt in range(2):
+            observed_pid = self._transport.cached_pid
             try:
                 resp = await self._client.request(
                     method,
@@ -646,23 +658,28 @@ class HermesAdapter(AgentAdapter):
                 raise
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 if attempt == 0:
-                    self._transport.invalidate_pid()
-                    await self._transport.reset_pool()
+                    self._invalidate_observed_pid(observed_pid)
                     continue
                 raise AgentOfflineError(
                     f"Agent '{self.spec.id}' connection failed: {exc}"
                 ) from exc
-            except httpx.TransportError as exc:
+            except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
                 can_retry = attempt == 0 and (
                     method in {"GET", "HEAD", "PATCH", "DELETE"}
                     or "Idempotency-Key" in merged_headers
                 )
                 if can_retry:
-                    self._transport.invalidate_pid()
-                    await self._transport.reset_pool()
+                    self._invalidate_observed_pid(observed_pid)
                     continue
                 raise AgentOfflineError(
                     f"Agent '{self.spec.id}' transport error: {exc}"
+                ) from exc
+            except httpx.TimeoutException as exc:
+                # ReadTimeout / WriteTimeout / PoolTimeout do not imply a dead container
+                # or changed PID; leave cached PID and active pooled streams untouched.
+                raise AgentUpstreamError(
+                    f"Hermes '{self.spec.id}' {method} {path} timed out: {exc}",
+                    status_code=504,
                 ) from exc
 
         if resp.status_code >= 400:
@@ -1119,6 +1136,11 @@ class HermesAdapter(AgentAdapter):
                         data_lines.append(value)
         except AgentOfflineError:
             raise
+        except httpx.TimeoutException as exc:
+            raise AgentUpstreamError(
+                f"Hermes '{self.spec.id}' SSE stream timed out: {exc}",
+                status_code=504,
+            ) from exc
         except httpx.TransportError as exc:
             raise AgentOfflineError(
                 f"Hermes '{self.spec.id}' SSE stream disconnected: {exc}"
