@@ -892,10 +892,57 @@ async def test_ops_copilot_step_up_tools_fallback_ladder_and_secret_scrubbing(
             "openrouter.example" in url and body["model"] == "google/gemini-2.5-flash"
             for url, body in seen_requests
         )
-        # Ensure secret was scrubbed before leaving to LLM provider
-        first_openrouter_payload = json.dumps(seen_requests[0][1])
-        assert "SecretLeakToken" not in first_openrouter_payload
-        assert "[REDACTED]" in first_openrouter_payload
+        # Ensure secret was scrubbed across BOTH OpenCode and OpenRouter egress requests
+        assert len(seen_requests) >= 3
+        for _, req_payload in seen_requests:
+            serialized_req = json.dumps(req_payload)
+            assert "SecretLeakToken" not in serialized_req
+            assert "[REDACTED]" in serialized_req
+
+        # Verify tool_calls arguments containing secrets are scrubbed on subsequent egress rounds
+        scrubbed_msgs = adapter._scrub_messages_for_egress(
+            [
+                {
+                    "role": "assistant",
+                    "content": "echo sk-ant-api03-ToolLeakContent1234567890",
+                    "tool_calls": [
+                        {
+                            "id": "call-x",
+                            "type": "function",
+                            "function": {
+                                "name": "get_agent_logs",
+                                "arguments": '{"agent_id":"toy","note":"sk-ant-api03-ToolCallSecret1234567890"}',
+                            },
+                        }
+                    ],
+                }
+            ]
+        )
+        scrubbed_serialized = json.dumps(scrubbed_msgs)
+        assert "ToolLeakContent" not in scrubbed_serialized
+        assert "ToolCallSecret" not in scrubbed_serialized
+        assert scrubbed_serialized.count("[REDACTED]") == 2
+
+        # Verify upstream HTTP error bodies with secrets are scrubbed before raising AgentUpstreamError
+        def err_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(502, text="bad key sk-ant-api03-UpstreamErrSecret1234567890")
+
+        failing_client = httpx.AsyncClient(transport=httpx.MockTransport(err_handler))
+        err_adapter = OpsCopilotAdapter(
+            db=db,
+            settings=settings,
+            metrics_provider=lambda: {},
+            cron_provider=lambda: [],
+            http_client=failing_client,
+        )
+        try:
+            with pytest.raises(AgentUpstreamError) as exc_info:
+                await err_adapter._call_llm([{"role": "user", "content": "hi"}])
+            assert "UpstreamErrSecret" not in str(exc_info.value)
+            assert "[REDACTED]" in str(exc_info.value)
+        finally:
+            await err_adapter.aclose()
     finally:
         await adapter.aclose()
 
@@ -977,6 +1024,32 @@ async def test_c99_separate_task_approval_and_deny_flow(tmp_path: Path) -> None:
         ]
         assert events[-1].event_type == "run.failed"
         assert "denied" in events[-1].data["error"].lower()
+
+        # Teardown race regression: stop_run on closing or broken active writer must be idempotent
+        class _ClosingWriter:
+            def is_closing(self) -> bool:
+                return True
+
+        class _BrokenWriter:
+            def is_closing(self) -> bool:
+                return False
+
+            def write(self, data: bytes) -> None:
+                del data
+                raise BrokenPipeError("socket closed during teardown")
+
+            async def drain(self) -> None:
+                return None
+
+        adapter._active_writers["race-closing"] = _ClosingWriter()  # type: ignore[assignment]
+        adapter._active_write_locks["race-closing"] = asyncio.Lock()
+        await adapter.stop_run("race-closing")
+
+        adapter._active_writers["race-broken"] = _BrokenWriter()  # type: ignore[assignment]
+        adapter._active_write_locks["race-broken"] = asyncio.Lock()
+        await adapter.stop_run("race-broken")
+        adapter._active_writers.clear()
+        adapter._active_write_locks.clear()
     finally:
         await daemon.stop()
         await adapter.aclose()

@@ -471,7 +471,7 @@ class OpsCopilotAdapter(AgentAdapter):
             return self._scrub(value)
         if isinstance(value, dict):
             return {str(k): self._scrub_value(v) for k, v in value.items()}
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [self._scrub_value(v) for v in value]
         return value
 
@@ -510,14 +510,7 @@ class OpsCopilotAdapter(AgentAdapter):
     def _scrub_messages_for_egress(
         self, messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        scrubbed: list[dict[str, Any]] = []
-        for msg in messages:
-            copied = dict(msg)
-            content = copied.get("content")
-            if isinstance(content, str):
-                copied["content"] = self._scrub(content)
-            scrubbed.append(copied)
-        return scrubbed
+        return [self._scrub_value(msg) for msg in messages]
 
     async def _call_llm(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         ladder = self._provider_ladder()
@@ -558,7 +551,7 @@ class OpsCopilotAdapter(AgentAdapter):
                         },
                     )
                     if resp.status_code >= 400:
-                        detail = resp.text.strip() or f"HTTP {resp.status_code}"
+                        detail = self._scrub(resp.text.strip()) or f"HTTP {resp.status_code}"
                         raise AgentUpstreamError(
                             f"LLM provider '{provider_name}' failed ({resp.status_code}): {detail}",
                             status_code=resp.status_code,
@@ -576,7 +569,7 @@ class OpsCopilotAdapter(AgentAdapter):
                 continue
 
         raise AgentUpstreamError(
-            f"All Ops Copilot LLM providers failed: {last_error}",
+            f"All Ops Copilot LLM providers failed: {self._scrub(str(last_error))}",
             status_code=502,
         ) from last_error
 

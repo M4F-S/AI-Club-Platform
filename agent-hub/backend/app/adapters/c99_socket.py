@@ -699,7 +699,12 @@ class C99SocketAdapter(AgentAdapter):
         if writer is None or lock is None:
             return
         async with lock:
-            await self._send_line(writer, {"op": "cancel"})
+            if self._active_writers.get(run_id) is not writer or writer.is_closing():
+                return
+            try:
+                await self._send_line(writer, {"op": "cancel"})
+            except AgentOfflineError:
+                return
 
     def stage_upload_path(self, filename: str) -> tuple[Path, str]:
         safe_name = sanitize_upload_filename(filename)
