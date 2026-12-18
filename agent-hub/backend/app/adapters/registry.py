@@ -39,6 +39,7 @@ def build_agent_registry(
     *,
     metrics_provider: Any = None,
     cron_provider: Any = None,
+    inbox_provider: Any = None,
     pid_resolver: Callable[[str], int] | None = None,
     dialer: Callable[[int, int], socket.socket] | None = None,
     llm_client: Any = None,
@@ -143,6 +144,7 @@ def build_agent_registry(
         settings=settings,
         metrics_provider=metrics_provider,
         cron_provider=cron_provider,
+        inbox_provider=inbox_provider,
         spec=ops_spec,
         **extra_ops,
     )

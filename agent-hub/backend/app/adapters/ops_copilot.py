@@ -401,6 +401,7 @@ class OpsCopilotAdapter(AgentAdapter):
         metrics_provider: Any = None,
         cron_provider: Any = None,
         *,
+        inbox_provider: Any = None,
         spec: AgentSpec | None = None,
         llm_client: Any = None,
         http_client: httpx.AsyncClient | None = None,
@@ -420,6 +421,7 @@ class OpsCopilotAdapter(AgentAdapter):
         self._settings = settings
         self._metrics_provider = metrics_provider
         self._cron_provider = cron_provider
+        self._inbox_provider = inbox_provider
         host_home = settings.db_path.parent
         self.spec = spec or AgentSpec(
             id="ops",
@@ -635,6 +637,22 @@ class OpsCopilotAdapter(AgentAdapter):
         if name == "get_inbox_alerts":
             unread_only = bool(args.get("unread_only", False))
             limit = int(args.get("limit", 20))
+            if self._inbox_provider is not None:
+                if hasattr(self._inbox_provider, "list_items"):
+                    result = await _maybe_await(
+                        self._inbox_provider.list_items(
+                            unread_only=unread_only, limit=limit
+                        )
+                    )
+                    if isinstance(result, dict) and isinstance(result.get("items"), list):
+                        return _to_jsonable(result["items"])
+                    return _to_jsonable(result)
+                if callable(self._inbox_provider):
+                    return _to_jsonable(
+                        await _maybe_await(
+                            self._inbox_provider(unread_only=unread_only, limit=limit)
+                        )
+                    )
             where = "WHERE is_read = 0" if unread_only else ""
             async with self._db.connect() as conn:
                 rows = await (
