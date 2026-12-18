@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HubClient } from '../api/client';
-import { streamSse } from '../api/sse';
+import { appendAfterSeq, streamSse } from '../api/sse';
 import { DEFAULT_CHUNK_SIZE_BYTES, uploadFileChunked } from '../api/uploader';
 import { renderSafeMarkdown } from '../markdown';
 import {
@@ -240,6 +240,31 @@ describe('PlatformAdapter', () => {
     expect(detectPlatformKind()).toBe('capacitor');
     expect(createPlatformAdapter('capacitor').isNative).toBe(true);
   });
+
+  it('never writes bearer tokens to unencrypted Capacitor Preferences when SecureStoragePlugin is absent', async () => {
+    const preferencesMock = {
+      get: vi.fn(async () => ({ value: 'should-not-read' })),
+      set: vi.fn(async () => undefined),
+      remove: vi.fn(async () => undefined),
+    };
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        Preferences: preferencesMock,
+      },
+    };
+
+    const adapter = createPlatformAdapter('capacitor');
+    expect(await adapter.tokenStore.getToken()).toBeNull();
+    await adapter.tokenStore.setToken('ephemeral-bearer-token');
+    expect(await adapter.tokenStore.getToken()).toBe('ephemeral-bearer-token');
+    await adapter.tokenStore.clearToken();
+    expect(await adapter.tokenStore.getToken()).toBeNull();
+
+    expect(preferencesMock.get).not.toHaveBeenCalled();
+    expect(preferencesMock.set).not.toHaveBeenCalled();
+    expect(preferencesMock.remove).not.toHaveBeenCalled();
+  });
 });
 
 describe('HubClient auth headers & SSE replay', () => {
@@ -366,6 +391,19 @@ describe('HubClient auth headers & SSE replay', () => {
     expect(received.map((f) => f.event)).toEqual(['text.delta', 'text.delta', 'run.completed']);
   });
 
+  it('preserves valid query string syntax when replacing an existing after_seq param', () => {
+    expect(appendAfterSeq('/api/runs/1/events', '5')).toBe('/api/runs/1/events?after_seq=5');
+    expect(appendAfterSeq('/api/runs/1/events?after_seq=5', '6')).toBe(
+      '/api/runs/1/events?after_seq=6',
+    );
+    expect(appendAfterSeq('/api/runs/1/events?foo=1&after_seq=5', '6')).toBe(
+      '/api/runs/1/events?foo=1&after_seq=6',
+    );
+    expect(appendAfterSeq('/api/runs/1/events?after_seq=5&foo=1', '6')).toBe(
+      '/api/runs/1/events?foo=1&after_seq=6',
+    );
+  });
+
   it('streams 4-phase auto-resume handoff over POST SSE with CSRF token', async () => {
     const encoder = new TextEncoder();
     let seenCsrf: string | null = null;
@@ -481,6 +519,17 @@ describe('Offline Demo Mode', () => {
     expect(phases).toContain(1);
     expect(phases).toContain(4);
     expect(finalHandoff?.event).toBe('handoff.completed');
+    expect(finalHandoff?.handoff_id).toBeTruthy();
+    expect(finalHandoff?.new_session_id).toBeTruthy();
+
+    const storedHandoff = await client.getHandoff(finalHandoff!.handoff_id!);
+    expect(storedHandoff.mode).toBe('auto_resume');
+    expect(storedHandoff.target_session_id).toBe(finalHandoff!.new_session_id);
+
+    const listedHandoffs = await client.listHandoffs('toy');
+    const listedMatch = listedHandoffs.find((h) => h.id === finalHandoff!.handoff_id);
+    expect(listedMatch?.mode).toBe('auto_resume');
+    expect(listedMatch?.target_session_id).toBe(finalHandoff!.new_session_id);
 
     expect(networkSpy).not.toHaveBeenCalled();
   });

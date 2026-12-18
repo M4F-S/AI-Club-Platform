@@ -77,15 +77,14 @@ export function parseSseChunk(buffer: string): { frames: SseFrame[]; remainder: 
   return { frames, remainder };
 }
 
-function appendAfterSeq(url: string, seq: string | undefined): string {
+export function appendAfterSeq(url: string, seq: string | undefined): string {
   if (!seq || !/^\d+$/.test(seq)) return url;
-  const separator = url.includes('?') ? '&' : '?';
   const cleaned = url.replace(/([?&])after_seq=\d+(&?)/, (_match, prefix: string, suffix: string) => {
     if (prefix === '?' && suffix === '&') return '?';
     if (suffix === '&') return prefix;
     return '';
   });
-  const joiner = cleaned.includes('?') ? (cleaned.endsWith('?') ? '' : '&') : separator;
+  const joiner = !cleaned.includes('?') ? '?' : cleaned.endsWith('?') ? '' : '&';
   return `${cleaned}${joiner}after_seq=${encodeURIComponent(seq)}`;
 }
 

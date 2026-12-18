@@ -27,7 +27,6 @@ interface CapacitorGlobal {
   isNativePlatform?: () => boolean;
   Plugins?: {
     SecureStoragePlugin?: CapacitorSecureStorage;
-    Preferences?: CapacitorSecureStorage;
     Haptics?: CapacitorHaptics;
     PushNotifications?: CapacitorPushNotifications;
   };
@@ -45,7 +44,8 @@ class CapacitorTokenStore implements TokenStore {
 
   private getPlugin(): CapacitorSecureStorage | null {
     const plugins = getCapacitor()?.Plugins;
-    return plugins?.SecureStoragePlugin ?? plugins?.Preferences ?? null;
+    // Never fall back to unencrypted Preferences (NSUserDefaults / SharedPreferences) for bearer tokens.
+    return plugins?.SecureStoragePlugin ?? null;
   }
 
   async getToken(): Promise<string | null> {

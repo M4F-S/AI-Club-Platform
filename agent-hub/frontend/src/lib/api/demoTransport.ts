@@ -795,7 +795,11 @@ export class DemoTransport {
     };
   }
 
-  async createHandoff(agentId: string, sessionId: string): Promise<HandoffRecord> {
+  private createHandoffRecord(
+    agentId: string,
+    sessionId: string,
+    mode: 'manual' | 'auto_resume',
+  ): HandoffRecord {
     const agent = this.agents.find((a) => a.id === agentId);
     const session = this.sessionsByAgent.get(agentId)?.find((s) => s.id === sessionId);
     const id = `hof_demo_${this.seqCounter++}`;
@@ -805,13 +809,18 @@ export class DemoTransport {
       agent_id: agentId,
       source_session_id: sessionId,
       target_session_id: '',
-      mode: 'manual',
+      mode,
       file_path: `/opt/data/handoffs/${id}.md`,
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       markdown: buildDemoHandoffMarkdown(agent?.name ?? agentId, session?.title ?? sessionId),
       created_at: Math.floor(Date.now() / 1000),
     };
     this.handoffs.unshift(record);
+    return record;
+  }
+
+  async createHandoff(agentId: string, sessionId: string): Promise<HandoffRecord> {
+    const record = this.createHandoffRecord(agentId, sessionId, 'manual');
     return { ...record };
   }
 
@@ -820,8 +829,7 @@ export class DemoTransport {
     sessionId: string,
     onPhase: (ev: HandoffPhaseEvent) => void,
   ): Promise<HandoffPhaseEvent> {
-    const record = await this.createHandoff(agentId, sessionId);
-    record.mode = 'auto_resume';
+    const record = this.createHandoffRecord(agentId, sessionId, 'auto_resume');
 
     const phase1: HandoffPhaseEvent = {
       event: 'handoff.phase',
