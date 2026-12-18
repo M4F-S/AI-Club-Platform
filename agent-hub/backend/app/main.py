@@ -17,6 +17,8 @@ from app.db import Database
 from app.routers.agents import router as agents_router
 from app.routers.auth import router as auth_router
 from app.routers.runs import router as runs_router
+from app.routers.uploads import router as uploads_router
+from app.services.media import MediaService
 from app.services.run_manager import RunManager
 
 STRICT_CSP = (
@@ -59,6 +61,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     agent_registry: Mapping[str, AgentAdapter] | None = None,
+    media_service: MediaService | None = None,
 ) -> FastAPI:
     """Construct configured FastAPI app instance."""
     cfg = settings or Settings.from_env()
@@ -69,15 +72,28 @@ def create_app(
         else build_agent_registry(db, cfg)
     )
     run_manager = RunManager(db, registry, cfg)
+    media = (
+        media_service
+        if media_service is not None
+        else MediaService(db, registry, cfg)
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await application.state.db.init()
         await application.state.run_manager.recover_stale_runs()
+        reaper_task = asyncio.create_task(
+            application.state.media_service.reap_loop(),
+            name="media-quota-reaper",
+        )
+        application.state.media_reaper_task = reaper_task
         try:
             yield
         finally:
+            reaper_task.cancel()
+            await asyncio.gather(reaper_task, return_exceptions=True)
             await application.state.run_manager.aclose()
+            await application.state.media_service.aclose()
             await asyncio.gather(
                 *(adapter.aclose() for adapter in application.state.agent_registry.values()),
                 return_exceptions=True,
@@ -92,11 +108,13 @@ def create_app(
     application.state.db = db
     application.state.agent_registry = registry
     application.state.run_manager = run_manager
+    application.state.media_service = media
 
     application.add_middleware(SecurityHeadersMiddleware)
     application.include_router(auth_router)
     application.include_router(agents_router)
     application.include_router(runs_router)
+    application.include_router(uploads_router)
 
     @application.get("/api/health")
     async def health() -> dict[str, str]:
