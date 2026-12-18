@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import shutil
 import time
 import uuid
@@ -40,6 +41,8 @@ _TIMELINE_ALERT_EVENTS: frozenset[str] = frozenset(
 )
 _MAX_BODY_CHARS = 16_000
 _PUSH_BODY_PREVIEW_CHARS = 280
+
+logger = logging.getLogger(__name__)
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -414,7 +417,10 @@ class InboxPushService:
     async def _poll_hermes(self) -> int:
         created_total = 0
         for agent_id, host_home in sorted(self._hermes_homes().items()):
+            host_home_resolved = host_home.resolve()
             cron_dir = host_home / "cron"
+            output_dir = cron_dir / "output"
+            output_root = output_dir.resolve()
             exec_db = cron_dir / "executions.db"
             seen_output_paths: set[Path] = set()
 
@@ -453,22 +459,23 @@ class InboxPushService:
                     error_text = str(row.get("error") or "").strip()
                     raw_out_path = str(row.get("output_path") or "").strip()
                     file_text = ""
+                    resolved_output_file: Path | None = None
                     if raw_out_path:
-                        p = Path(raw_out_path)
-                        if not p.is_file() and raw_out_path.startswith("/opt/data/"):
-                            rel_container = raw_out_path.removeprefix("/opt/data/").lstrip("/")
-                            candidate = (host_home / rel_container).resolve()
-                            if candidate.is_relative_to(host_home.resolve()):
-                                p = candidate
                         try:
-                            resolved_p = p.resolve()
-                            seen_output_paths.add(resolved_p)
-                            if resolved_p.is_file() and resolved_p.stat().st_size > 0:
-                                file_text = resolved_p.read_text(
-                                    encoding="utf-8", errors="replace"
-                                ).strip()
+                            if raw_out_path.startswith("/opt/data/"):
+                                rel_container = raw_out_path.removeprefix("/opt/data/").lstrip("/")
+                                candidate = (host_home_resolved / rel_container).resolve()
+                            else:
+                                candidate = Path(raw_out_path).resolve()
+                            if candidate.is_relative_to(host_home_resolved):
+                                resolved_output_file = candidate
+                                seen_output_paths.add(candidate)
+                                if candidate.is_file() and candidate.stat().st_size > 0:
+                                    file_text = candidate.read_text(
+                                        encoding="utf-8", errors="replace"
+                                    ).strip()
                         except OSError:
-                            pass
+                            resolved_output_file = None
 
                     combined_output = file_text or output_text
                     ts = coerce_timestamp(
@@ -495,11 +502,20 @@ class InboxPushService:
                         # Strict Noise Filter: silent completed ticks with 0-byte/empty output produce 0 items.
                         if not combined_output:
                             continue
+                        if (
+                            file_text
+                            and resolved_output_file is not None
+                            and resolved_output_file.is_relative_to(output_root)
+                        ):
+                            rel_out = resolved_output_file.relative_to(output_root).as_posix()
+                            dedup_key = f"hermes:output:{agent_id}:{rel_out}"
+                        else:
+                            dedup_key = f"hermes:exec:{agent_id}:{exec_id}"
                         title = _extract_markdown_title(
                             combined_output, f"{agent_id}: {job_id} briefing"
                         )
                         _, created = await self._insert_if_new(
-                            source_dedup_key=f"hermes:exec:{agent_id}:{exec_id}",
+                            source_dedup_key=dedup_key,
                             source_layer="hermes",
                             owner=agent_id,
                             severity="info",
@@ -536,17 +552,18 @@ class InboxPushService:
                         created_total += 1
 
             # Scan standalone report files in `<home>/cron/output/`
-            output_dir = cron_dir / "output"
             if output_dir.is_dir():
-                def _scan_output_files() -> list[tuple[Path, str, float]]:
-                    found: list[tuple[Path, str, float]] = []
+                def _scan_output_files() -> list[tuple[str, str, float]]:
+                    found: list[tuple[str, str, float]] = []
                     try:
                         for fpath in sorted(output_dir.rglob("*")):
-                            if not fpath.is_file() or fpath.name.startswith("."):
+                            if fpath.name.startswith("."):
                                 continue
                             try:
                                 resolved = fpath.resolve()
-                                if resolved in seen_output_paths:
+                                if not resolved.is_relative_to(output_root):
+                                    continue
+                                if not resolved.is_file() or resolved in seen_output_paths:
                                     continue
                                 st = resolved.stat()
                                 # Strict Noise Filter: skip 0-byte files immediately.
@@ -557,16 +574,16 @@ class InboxPushService:
                                 ).strip()
                                 if not text:
                                     continue
-                                found.append((resolved, text, st.st_mtime))
+                                rel_posix = resolved.relative_to(output_root).as_posix()
+                                found.append((rel_posix, text, st.st_mtime))
                             except OSError:
                                 continue
                     except OSError:
                         pass
                     return found
 
-                for resolved_file, content, mtime in await asyncio.to_thread(_scan_output_files):
-                    rel = resolved_file.relative_to(output_dir.resolve()).as_posix()
-                    job_id = rel.split("/", 1)[0] if "/" in rel else resolved_file.stem
+                for rel, content, mtime in await asyncio.to_thread(_scan_output_files):
+                    job_id = rel.split("/", 1)[0] if "/" in rel else Path(rel).stem
                     title = _extract_markdown_title(
                         content, f"{agent_id}: {job_id} briefing"
                     )
@@ -764,6 +781,9 @@ class InboxPushService:
                 await self.poll_once()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Inbox briefing poll iteration failed: %s",
+                    self._scrub(str(exc)) or type(exc).__name__,
+                )
             await asyncio.sleep(max(0.05, self.poll_interval_seconds))

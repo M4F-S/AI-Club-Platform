@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
 import shutil
 import time
@@ -27,6 +28,8 @@ AGENT_DOCKER_NAMES: frozenset[str] = frozenset(HERMES_CONTAINER_NAMES.values())
 AGENT_SYSTEMD_UNITS: frozenset[str] = frozenset(
     {"belya.service", "almaz.service", "agent-hub.service"}
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -585,6 +588,14 @@ class VpsMetricsService:
                 await self.record_snapshot()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                extra = (
+                    self._settings.configured_secrets()
+                    if self._settings is not None
+                    else ()
+                )
+                logger.warning(
+                    "VPS metrics poll iteration failed: %s",
+                    scrub_secrets(str(exc), extra_secrets=extra) or type(exc).__name__,
+                )
             await asyncio.sleep(max(0.05, self.sample_interval_seconds))

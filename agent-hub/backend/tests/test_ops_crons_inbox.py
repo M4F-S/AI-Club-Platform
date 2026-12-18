@@ -1129,3 +1129,285 @@ async def test_internal_alerts_edge_cases_and_ops_copilot_live_providers(
         assert len(inbox_res) == 1
         assert inbox_res[0]["title"] == "IPv6 Alert"
 
+
+async def test_security_untrusted_output_path_and_symlink_escapes_blocked(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "hub.db")
+    await db.init()
+    await seed_admin_user(db, username="admin", password="SuperStrongPassword123!")
+
+    outside_secret = tmp_path / "outside_host_secret.txt"
+    outside_secret.write_text("TOP_SECRET_HOST_FILE_CONTENT_DO_NOT_LEAK\n", encoding="utf-8")
+
+    toy_home = tmp_path / "toy-hermes"
+    cron_dir = toy_home / "cron"
+    job_out_dir = cron_dir / "output" / "job-escape"
+    job_out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Legitimate file (older) + symlink escaping output root (newer)
+    safe_file = job_out_dir / "01-safe.md"
+    safe_file.write_text("# Safe Report\nRoutine ok.\n", encoding="utf-8")
+    symlink_escape = job_out_dir / "99-symlink-escape.md"
+    symlink_escape.symlink_to(outside_secret)
+
+    # Also symlink directly inside host_home pointing outside
+    home_symlink = toy_home / "escaped.txt"
+    home_symlink.symlink_to(outside_secret)
+
+    (cron_dir / "jobs.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-escape",
+                        "name": "Escape Check",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Check",
+                        "enabled": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    exec_db = cron_dir / "executions.db"
+    conn = sqlite3.connect(exec_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                output TEXT DEFAULT '',
+                output_path TEXT DEFAULT '',
+                error TEXT DEFAULT ''
+            );
+            """
+        )
+        # 1. Direct arbitrary host path outside host_home
+        conn.execute(
+            "INSERT INTO executions (job_id, status, started_at, finished_at, output, output_path, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("job-arb", "completed", 1766040000.0, 1766040001.0, "", str(outside_secret), ""),
+        )
+        # 2. Container path traversal `/opt/data/../../...`
+        conn.execute(
+            "INSERT INTO executions (job_id, status, started_at, finished_at, output, output_path, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("job-trav", "completed", 1766040010.0, 1766040011.0, "", f"/opt/data/../{outside_secret.name}", ""),
+        )
+        # 3. Symlink inside host_home pointing outside host_home
+        conn.execute(
+            "INSERT INTO executions (job_id, status, started_at, finished_at, output, output_path, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("job-sym", "completed", 1766040020.0, 1766040021.0, "", str(home_symlink), ""),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    settings = Settings(db_path=tmp_path / "hub.db", vapid_private_key="k")
+    pushed_bodies: list[str] = []
+
+    inbox_service = InboxPushService(
+        db=db,
+        settings=settings,
+        hermes_homes={"toy": toy_home},
+        c99_dbs={},
+        command_runner=lambda _a: {"returncode": 0, "stdout": "[]", "stderr": ""},
+        webpush_fn=lambda **kw: pushed_bodies.append(kw["data"]) or SimpleNamespace(status_code=201),
+    )
+    await inbox_service.subscribe(
+        user_id=1,
+        endpoint="https://push.example.com/sec",
+        p256dh="p256dh",
+        auth="auth",
+    )
+
+    # poll_once MUST NOT raise ValueError on symlink escape and MUST ONLY ingest 01-safe.md
+    created = await inbox_service.poll_once()
+    assert created == 1
+    listing = await inbox_service.list_items(limit=20)
+    assert len(listing["items"]) == 1
+    assert "Safe Report" in listing["items"][0]["title"]
+    combined = " ".join(f"{i['title']} {i['body']}" for i in listing["items"]) + " ".join(pushed_bodies)
+    assert "TOP_SECRET_HOST_FILE_CONTENT_DO_NOT_LEAK" not in combined
+
+    # CronCollector must also skip symlink escape in preview and get_job_output
+    toy_adapter = _FakeHermesJobAdapter("toy", toy_home)
+    collector = CronCollector(
+        agent_registry={"toy": toy_adapter},
+        settings=settings,
+        c99_dbs={},
+        cron_d_dir=tmp_path / "no_cron_d",
+        command_runner=lambda _a: {"returncode": 0, "stdout": "[]", "stderr": ""},
+    )
+    jobs = await collector.list_all_jobs(layer="hermes")
+    assert len(jobs) == 1
+    assert "TOP_SECRET_HOST_FILE_CONTENT_DO_NOT_LEAK" not in jobs[0].last_output_preview
+    assert "Safe Report" in jobs[0].last_output_preview
+
+    out_payload = await collector.get_job_output(jobs[0].id)
+    assert "TOP_SECRET_HOST_FILE_CONTENT_DO_NOT_LEAK" not in out_payload["content"]
+    assert "Safe Report" in out_payload["content"]
+    assert all(f["filename"] != "99-symlink-escape.md" for f in out_payload["files"])
+
+
+async def test_hermes_briefing_not_duplicated_after_200_subsequent_executions(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "hub.db")
+    await db.init()
+    await seed_admin_user(db, username="admin", password="SuperStrongPassword123!")
+
+    toy_home = tmp_path / "toy-hermes"
+    out_dir = toy_home / "cron" / "output" / "job-daily"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    briefing_file = out_dir / "2026-12-18.md"
+    briefing_file.write_text("# Daily Summary\nEverything green.\n", encoding="utf-8")
+
+    exec_db = toy_home / "cron" / "executions.db"
+    conn = sqlite3.connect(exec_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                output TEXT DEFAULT '',
+                output_path TEXT DEFAULT '',
+                error TEXT DEFAULT ''
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO executions (job_id, status, started_at, finished_at, output, output_path, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("job-daily", "completed", 1766040000.0, 1766040005.0, "", "/opt/data/cron/output/job-daily/2026-12-18.md", ""),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    settings = Settings(db_path=tmp_path / "hub.db", vapid_private_key="k")
+    push_count = [0]
+    service = InboxPushService(
+        db=db,
+        settings=settings,
+        hermes_homes={"toy": toy_home},
+        c99_dbs={},
+        command_runner=lambda _a: {"returncode": 0, "stdout": "[]", "stderr": ""},
+        webpush_fn=lambda **_kw: push_count.__setitem__(0, push_count[0] + 1) or SimpleNamespace(status_code=201),
+    )
+    await service.subscribe(
+        user_id=1,
+        endpoint="https://push.example.com/hist",
+        p256dh="p256dh",
+        auth="auth",
+    )
+
+    assert await service.poll_once() == 1
+    assert push_count[0] == 1
+
+    # Insert 205 silent ticks so the original briefing execution falls off the LIMIT 200 window
+    conn = sqlite3.connect(exec_db)
+    try:
+        conn.executemany(
+            "INSERT INTO executions (job_id, status, started_at, finished_at, output, output_path, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("job-tick", "completed", 1766041000.0 + i, 1766041001.0 + i, "", "", "")
+                for i in range(205)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Re-polling MUST NOT create a duplicate item or push!
+    assert await service.poll_once() == 0
+    assert push_count[0] == 1
+    listing = await service.list_items(limit=20)
+    assert len(listing["items"]) == 1
+    assert listing["items"][0]["source_dedup_key"] == "hermes:output:toy:job-daily/2026-12-18.md"
+
+
+async def test_internal_alerts_rejects_proxy_headers_from_loopback_and_poll_loops_log_scrubbed_warnings(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    settings = Settings(
+        db_path=tmp_path / "hub.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+        internal_alert_token="loopback-direct-only-token",
+    )
+    app = create_app(settings)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 52001))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            for header_name, header_val in (
+                ("X-Forwarded-For", "198.51.100.5"),
+                ("X-Real-IP", "198.51.100.5"),
+                ("Forwarded", "for=198.51.100.5"),
+            ):
+                resp = await client.post(
+                    "/api/internal/alerts",
+                    headers={
+                        "X-Internal-Token": settings.internal_alert_token,
+                        header_name: header_val,
+                    },
+                    json={"title": "Proxied", "body": "Should fail"},
+                )
+                assert resp.status_code == 403, f"Expected 403 when {header_name} present"
+
+    # Verify poll_loop() logs scrubbed warnings rather than silently swallowing exceptions
+    db = Database(tmp_path / "poll_log.db")
+    await db.init()
+    secret_tok = "sk-or-v1-" + "z" * 52
+
+    vps_svc = VpsMetricsService(
+        db=db,
+        settings=settings,
+        sample_interval_seconds=0.05,
+        initial_delay_seconds=0.0,
+    )
+
+    async def boom_vps(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError(f"metrics failure with {secret_tok}")
+
+    vps_svc.record_snapshot = boom_vps  # type: ignore[method-assign]
+
+    inbox_svc = InboxPushService(
+        db=db,
+        settings=settings,
+        poll_interval_seconds=0.05,
+        initial_delay_seconds=0.0,
+    )
+
+    async def boom_inbox() -> int:
+        raise RuntimeError(f"inbox failure with {secret_tok}")
+
+    inbox_svc.poll_once = boom_inbox  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING):
+        t1 = asyncio.create_task(vps_svc.poll_loop())
+        t2 = asyncio.create_task(inbox_svc.poll_loop())
+        await asyncio.sleep(0.06)
+        t1.cancel()
+        t2.cancel()
+        await asyncio.gather(t1, t2, return_exceptions=True)
+
+    messages = "\n".join(r.getMessage() for r in caplog.records)
+    assert "VPS metrics poll iteration failed" in messages
+    assert "Inbox briefing poll iteration failed" in messages
+    assert secret_tok not in messages
+    assert "[REDACTED]" in messages
+
+

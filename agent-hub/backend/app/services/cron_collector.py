@@ -317,19 +317,23 @@ def _parse_crontab_lines(
 def _read_latest_output_file(
     output_job_dir: Path, *, max_chars: int
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Read newest regular file inside `<home>/cron/output/<job_id>/`."""
+    """Read newest regular file strictly contained inside `<home>/cron/output/<job_id>/`."""
     if not output_job_dir.is_dir():
         return "", []
+    root_resolved = output_job_dir.resolve()
     files: list[tuple[float, str, Path, int]] = []
     try:
         for entry in output_job_dir.iterdir():
-            if not entry.is_file() or entry.name.startswith("."):
+            if entry.name.startswith("."):
                 continue
             try:
-                st = entry.stat()
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+                    continue
+                st = resolved.stat()
             except OSError:
                 continue
-            files.append((st.st_mtime, entry.name, entry, st.st_size))
+            files.append((st.st_mtime, entry.name, resolved, st.st_size))
     except OSError:
         return "", []
 

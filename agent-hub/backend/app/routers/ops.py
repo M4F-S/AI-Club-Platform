@@ -32,6 +32,7 @@ from app.services.vps_metrics import VpsMetricsService, serialize_snapshot
 router = APIRouter(prefix="/api", tags=["ops"])
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+_PROXY_FORWARD_HEADERS: tuple[str, ...] = ("x-forwarded-for", "x-real-ip", "forwarded")
 
 
 class PushKeysPayload(BaseModel):
@@ -366,6 +367,11 @@ async def ingest_internal_alert(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Internal alert endpoint accepts loopback connections only",
+        )
+    if any(request.headers.get(h) for h in _PROXY_FORWARD_HEADERS):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Internal alert endpoint rejects reverse-proxied requests",
         )
 
     settings: Settings = request.app.state.settings
