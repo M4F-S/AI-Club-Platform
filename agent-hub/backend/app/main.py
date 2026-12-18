@@ -16,8 +16,10 @@ from app.config import Settings
 from app.db import Database
 from app.routers.agents import router as agents_router
 from app.routers.auth import router as auth_router
+from app.routers.handoffs import router as handoffs_router
 from app.routers.runs import router as runs_router
 from app.routers.uploads import router as uploads_router
+from app.services.handoff import HandoffService
 from app.services.media import MediaService
 from app.services.run_manager import RunManager
 
@@ -62,6 +64,7 @@ def create_app(
     *,
     agent_registry: Mapping[str, AgentAdapter] | None = None,
     media_service: MediaService | None = None,
+    handoff_service: HandoffService | None = None,
 ) -> FastAPI:
     """Construct configured FastAPI app instance."""
     cfg = settings or Settings.from_env()
@@ -76,6 +79,11 @@ def create_app(
         media_service
         if media_service is not None
         else MediaService(db, registry, cfg)
+    )
+    handoff = (
+        handoff_service
+        if handoff_service is not None
+        else HandoffService(db, registry, run_manager, cfg)
     )
 
     @asynccontextmanager
@@ -93,6 +101,7 @@ def create_app(
             reaper_task.cancel()
             await asyncio.gather(reaper_task, return_exceptions=True)
             await application.state.run_manager.aclose()
+            await application.state.handoff_service.aclose()
             await application.state.media_service.aclose()
             await asyncio.gather(
                 *(adapter.aclose() for adapter in application.state.agent_registry.values()),
@@ -109,12 +118,14 @@ def create_app(
     application.state.agent_registry = registry
     application.state.run_manager = run_manager
     application.state.media_service = media
+    application.state.handoff_service = handoff
 
     application.add_middleware(SecurityHeadersMiddleware)
     application.include_router(auth_router)
     application.include_router(agents_router)
     application.include_router(runs_router)
     application.include_router(uploads_router)
+    application.include_router(handoffs_router)
 
     @application.get("/api/health")
     async def health() -> dict[str, str]:
