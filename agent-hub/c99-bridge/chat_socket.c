@@ -1182,13 +1182,13 @@ static ChatApprovalResult turn_request_approval(void *vctx,
     }
     if (rstat == CONN_LINE_TOO_LONG) {
         tctx->cancelled = true;
-        return CHAT_APPROVAL_DENIED;
+        return CHAT_APPROVAL_CANCELLED;
     }
 
     if (!parse_command_json(line, &cmd)) {
         free(line);
         tctx->cancelled = true;
-        return CHAT_APPROVAL_DENIED;
+        return CHAT_APPROVAL_CANCELLED;
     }
     free(line);
 
@@ -1206,7 +1206,7 @@ static ChatApprovalResult turn_request_approval(void *vctx,
         }
     } else {
         tctx->cancelled = true;
-        result = CHAT_APPROVAL_DENIED;
+        result = CHAT_APPROVAL_CANCELLED;
     }
 
     parsed_cmd_free(&cmd);

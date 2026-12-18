@@ -1,12 +1,16 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "chat_socket.h"
 
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -356,6 +360,10 @@ static int connect_unix_client(const char *sock_path) {
         assert(strlen(sock_path) < sizeof(addr.sun_path));
         memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
         if (connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == 0) {
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#endif
             return fd;
         }
         close(fd);
@@ -368,11 +376,36 @@ static int connect_unix_client(const char *sock_path) {
     return -1;
 }
 
+static void write_buf_best_effort(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+#else
+        ssize_t n = write(fd, buf + off, len - off);
+#endif
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        off += (size_t)n;
+    }
+}
+
 static void write_str_all(int fd, const char *s) {
     size_t len = strlen(s);
     size_t off = 0;
     while (off < len) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, s + off, len - off, MSG_NOSIGNAL);
+#else
         ssize_t n = write(fd, s + off, len - off);
+#endif
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         assert(n > 0);
         off += (size_t)n;
     }
@@ -674,6 +707,100 @@ static void test_approval_timeout_and_cancel_never_hang(void) {
 
     assert(read_line_fd(fd, line, sizeof(line)));
     assert(strstr(line, "\"event\":\"error\"") != NULL);
+    assert(read_line_fd(fd, line, sizeof(line)) == false);
+    close(fd);
+    pthread_join(th, NULL);
+    assert(ag.permission_granted == false);
+    assert(ag.tool_executed == false);
+    assert(ag.step_aborted == true);
+
+    /* (b2) Invalid JSON during approval wait aborts cleanly without assistant.completed */
+    init_mock_harness(&harness, &ag);
+    ag.tool_requires_ask = true;
+    srv->approval_timeout_ms = 5000;
+    sctx.iterations = 1;
+    sctx.handled_count = 0;
+    assert(pthread_create(&th, NULL, server_loop_thread, &sctx) == 0);
+
+    fd = connect_unix_client(sock_path);
+    write_str_all(fd, "{\"op\":\"turn\",\"session_id\":\"web_01\",\"prompt\":\"bad approval json\"}\n");
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"tool.started\"") != NULL);
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"approval.requested\"") != NULL);
+
+    write_str_all(fd, "{not valid json\n");
+
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"error\"") != NULL);
+    assert(strstr(line, "turn cancelled") != NULL);
+    assert(strstr(line, "assistant.completed") == NULL);
+    assert(read_line_fd(fd, line, sizeof(line)) == false);
+    close(fd);
+    pthread_join(th, NULL);
+    assert(ag.permission_granted == false);
+    assert(ag.tool_executed == false);
+    assert(ag.step_aborted == true);
+
+    /* (b3) Unexpected op during approval wait aborts cleanly without assistant.completed */
+    init_mock_harness(&harness, &ag);
+    ag.tool_requires_ask = true;
+    sctx.iterations = 1;
+    sctx.handled_count = 0;
+    assert(pthread_create(&th, NULL, server_loop_thread, &sctx) == 0);
+
+    fd = connect_unix_client(sock_path);
+    write_str_all(fd, "{\"op\":\"turn\",\"session_id\":\"web_01\",\"prompt\":\"unexpected op during approval\"}\n");
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"tool.started\"") != NULL);
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"approval.requested\"") != NULL);
+
+    write_str_all(fd, "{\"op\":\"status\"}\n");
+
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"error\"") != NULL);
+    assert(strstr(line, "turn cancelled") != NULL);
+    assert(read_line_fd(fd, line, sizeof(line)) == false);
+    close(fd);
+    pthread_join(th, NULL);
+    assert(ag.permission_granted == false);
+    assert(ag.tool_executed == false);
+    assert(ag.step_aborted == true);
+
+    /* (b4) Oversized line during approval wait aborts cleanly without assistant.completed */
+    init_mock_harness(&harness, &ag);
+    ag.tool_requires_ask = true;
+    sctx.iterations = 1;
+    sctx.handled_count = 0;
+    assert(pthread_create(&th, NULL, server_loop_thread, &sctx) == 0);
+
+    fd = connect_unix_client(sock_path);
+    write_str_all(fd, "{\"op\":\"turn\",\"session_id\":\"web_01\",\"prompt\":\"oversized approval\"}\n");
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"tool.started\"") != NULL);
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"approval.requested\"") != NULL);
+
+    {
+        size_t big_len = CHAT_SOCKET_MAX_LINE_BYTES + 128u;
+        char *big = (char *)malloc(big_len + 2u);
+        assert(big != NULL);
+        memset(big, 'x', big_len);
+        memcpy(big, "{\"op\":\"approval\",\"choice\":\"", 27);
+        big[big_len - 2] = '"';
+        big[big_len - 1] = '}';
+        big[big_len] = '\n';
+        big[big_len + 1] = '\0';
+        write_buf_best_effort(fd, big, big_len + 1);
+        free(big);
+    }
+
+    assert(read_line_fd(fd, line, sizeof(line)));
+    assert(strstr(line, "\"event\":\"error\"") != NULL);
+    assert(strstr(line, "turn cancelled") != NULL);
+    assert(strstr(line, "assistant.completed") == NULL);
+    assert(read_line_fd(fd, line, sizeof(line)) == false);
     close(fd);
     pthread_join(th, NULL);
     assert(ag.permission_granted == false);
@@ -786,7 +913,6 @@ static void test_line_cap_and_malformed_json_and_escaping(void) {
     {
         size_t big_len = CHAT_SOCKET_MAX_LINE_BYTES + 128u;
         char *big = (char *)malloc(big_len + 2u);
-        size_t off = 0;
         assert(big != NULL);
         memset(big, 'a', big_len);
         memcpy(big, "{\"op\":\"status\",\"pad\":\"", 22);
@@ -796,16 +922,10 @@ static void test_line_cap_and_malformed_json_and_escaping(void) {
         big[big_len + 1] = '\0';
 
         fd = connect_unix_client(sock_path);
-        while (off < big_len + 1) {
-            ssize_t n = write(fd, big + off, (big_len + 1) - off);
-            if (n <= 0) {
-                break;
-            }
-            off += (size_t)n;
-        }
-        if (read_line_fd(fd, line, sizeof(line))) {
-            assert(strstr(line, "\"ok\":false") != NULL || strstr(line, "\"event\":\"error\"") != NULL);
-        }
+        write_buf_best_effort(fd, big, big_len + 1);
+        assert(read_line_fd(fd, line, sizeof(line)));
+        assert(strstr(line, "\"ok\":false") != NULL);
+        assert(strstr(line, "line exceeds max 262144 bytes") != NULL);
         close(fd);
         free(big);
     }
@@ -859,6 +979,7 @@ static void test_line_cap_and_malformed_json_and_escaping(void) {
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     test_status_and_session_lifecycle();
     test_turn_streaming_and_tool_events();
     test_approval_timeout_and_cancel_never_hang();
