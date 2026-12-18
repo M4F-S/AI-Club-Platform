@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import FileResponse
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -191,11 +194,67 @@ def create_app(
     application.include_router(handoffs_router)
     application.include_router(ops_router)
 
-    @application.get("/api/health")
+    @application.api_route("/api/health", methods=["GET", "HEAD"])
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    if cfg.static_dir is not None:
+        _mount_frontend_spa(application, cfg.static_dir)
+
     return application
+
+
+def _mount_frontend_spa(application: FastAPI, static_dir: Path) -> None:
+    """Serve compiled Svelte SPA static files and client-side fallback without shadowing `/api/*`."""
+    static_root = static_dir.resolve()
+    index_html = static_root / "index.html"
+    if not index_html.is_file():
+        return
+
+    def _safe_static_file(rel_path: str) -> Path | None:
+        cleaned = rel_path.lstrip("/")
+        if not cleaned or "\x00" in cleaned:
+            return None
+        parts = Path(cleaned).parts
+        if any(part in ("..", "") for part in parts):
+            return None
+        candidate = (static_root / cleaned).resolve()
+        try:
+            candidate.relative_to(static_root)
+        except ValueError:
+            return None
+        if candidate.is_file():
+            return candidate
+        return None
+
+    @application.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        normalized = full_path.lstrip("/")
+        if normalized == "api" or normalized.startswith("api/"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+        if normalized:
+            candidate = _safe_static_file(normalized)
+            if candidate is not None:
+                media_type: str | None = None
+                if candidate.suffix == ".webmanifest":
+                    media_type = "application/manifest+json"
+                else:
+                    media_type, _ = mimetypes.guess_type(str(candidate))
+                headers: dict[str, str] = {}
+                if normalized == "sw.js" or normalized == "index.html":
+                    headers["Cache-Control"] = "no-cache"
+                elif normalized.startswith("assets/"):
+                    headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                return FileResponse(candidate, media_type=media_type, headers=headers)
+            if normalized.startswith("assets/"):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
+
+        return FileResponse(
+            index_html,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
 
 app = create_app()

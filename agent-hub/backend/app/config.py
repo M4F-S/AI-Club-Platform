@@ -24,6 +24,11 @@ def _parse_csv(raw: str | None) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+DEFAULT_BIND_HOSTS: tuple[str, ...] = ("127.0.0.1", "172.16.2.1")
+DEFAULT_BIND_PORT: int = 8645
+DEFAULT_STATIC_DIR: Path = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
 @dataclass
 class Settings:
     """Runtime configuration for Sovereign Agent Hub."""
@@ -49,6 +54,9 @@ class Settings:
     lockout_max_attempts: int = 5
     lockout_window_seconds: int = 900
     trusted_proxy_ips: tuple[str, ...] = ("127.0.0.1", "::1", "172.16.2.1")
+    bind_hosts: tuple[str, ...] = DEFAULT_BIND_HOSTS
+    bind_port: int = DEFAULT_BIND_PORT
+    static_dir: Path | None = DEFAULT_STATIC_DIR
     extra_secrets: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -56,11 +64,29 @@ class Settings:
         self.upload_dir = Path(self.upload_dir)
         self.allowed_origins = tuple(self.allowed_origins)
         self.trusted_proxy_ips = tuple(self.trusted_proxy_ips)
+        self.bind_hosts = tuple(self.bind_hosts)
+        self.bind_port = int(self.bind_port)
+        self.static_dir = Path(self.static_dir) if self.static_dir is not None else None
         self.extra_secrets = tuple(self.extra_secrets)
 
     @classmethod
     def from_env(cls) -> Settings:
         """Load Settings from environment variables without hardcoding secrets."""
+        raw_bind_hosts = os.environ.get("AGENT_HUB_BIND_HOSTS")
+        bind_hosts = (
+            _parse_csv(raw_bind_hosts)
+            if raw_bind_hosts is not None
+            else DEFAULT_BIND_HOSTS
+        )
+        raw_port = os.environ.get("AGENT_HUB_PORT")
+        bind_port = int(raw_port) if raw_port is not None and raw_port.strip() else DEFAULT_BIND_PORT
+        raw_static = os.environ.get("AGENT_HUB_STATIC_DIR")
+        if raw_static is None:
+            static_dir: Path | None = DEFAULT_STATIC_DIR
+        elif raw_static.strip() == "":
+            static_dir = None
+        else:
+            static_dir = Path(raw_static.strip())
         return cls(
             db_path=Path(os.environ.get("AGENT_HUB_DB_PATH", "/var/lib/agent-hub/hub.db")),
             upload_dir=Path(
@@ -91,6 +117,9 @@ class Settings:
             trusted_proxy_ips=_parse_csv(
                 os.environ.get("AGENT_HUB_TRUSTED_PROXIES", "127.0.0.1,::1,172.16.2.1")
             ),
+            bind_hosts=bind_hosts,
+            bind_port=bind_port,
+            static_dir=static_dir,
         )
 
     def configured_secrets(self) -> tuple[str, ...]:

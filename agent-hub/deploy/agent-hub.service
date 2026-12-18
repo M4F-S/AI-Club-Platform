@@ -1,0 +1,43 @@
+[Unit]
+Description=Sovereign Agent Hub (FastAPI Dual-Socket Command Center)
+Documentation=file:///opt/agent-hub/deploy/RUNBOOK.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-hub/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=AGENT_HUB_STATIC_DIR=/opt/agent-hub/frontend/dist
+EnvironmentFile=/etc/agent-hub/agent-hub.env
+ExecStart=/opt/agent-hub/backend/.venv/bin/python -m app.serve
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=mixed
+
+# State and resource caps
+StateDirectory=agent-hub
+StateDirectoryMode=0750
+UMask=0027
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=128
+LimitNOFILE=4096
+
+# Hardening compatible with setns() netns dialing, Docker socket, and agent upload staging
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-hub
+
+[Install]
+WantedBy=multi-user.target
