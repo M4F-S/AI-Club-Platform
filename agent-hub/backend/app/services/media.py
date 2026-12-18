@@ -239,7 +239,17 @@ async def _default_command_runner(
 
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (TimeoutError, asyncio.CancelledError):
+    except TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
+        return 124, b"", b"command timed out"
+    except asyncio.CancelledError:
         try:
             proc.kill()
         except ProcessLookupError:
@@ -787,14 +797,30 @@ class MediaService:
                     await conn.commit()
 
                 # Run modality preprocessing outside the DB write transaction.
-                transcript, extracted_text, preview_path, meta = await self._preprocess_media(
-                    upload_id=clean_id,
-                    adapter=adapter,
-                    staged_path=staging_path,
-                    filename=filename,
-                    mime_type=mime_type,
-                    kind=kind,
-                )
+                try:
+                    transcript, extracted_text, preview_path, meta = await self._preprocess_media(
+                        upload_id=clean_id,
+                        adapter=adapter,
+                        staged_path=staging_path,
+                        filename=filename,
+                        mime_type=mime_type,
+                        kind=kind,
+                    )
+                except BaseException as exc:
+                    err_detail = self._scrub(
+                        f"preprocess_failed: {exc.__class__.__name__}: {exc}"
+                    )[:300]
+                    fail_meta = json.dumps({"warnings": [err_detail]}, separators=(",", ":"))
+                    try:
+                        async with self.db.connect() as conn:
+                            await conn.execute(
+                                "UPDATE uploads SET status = 'failed', metadata_json = ? WHERE id = ?",
+                                (fail_meta, clean_id),
+                            )
+                            await conn.commit()
+                    except Exception:
+                        pass
+                    raise
 
                 now = self._clock()
                 expires_at = now + self.raw_ttl_seconds
@@ -1058,7 +1084,27 @@ class MediaService:
                 meta["keyframe_paths"] = [str(p) for p in keyframes]
                 preview_path = str(keyframes[0])
                 meta["thumbnail_url"] = f"/api/uploads/{upload_id}/preview"
-                if adapter.spec.runtime_type == "c99" and self.settings.openrouter_api_key:
+                if adapter.spec.runtime_type == "hermes":
+                    inline_urls: list[str] = []
+                    used_bytes = 0
+                    for kf in keyframes:
+                        try:
+                            kf_size = kf.stat().st_size
+                        except OSError:
+                            continue
+                        if used_bytes + kf_size > DEFAULT_MAX_INLINE_IMAGE_BYTES:
+                            warnings.append("video_keyframes_inline_truncated")
+                            break
+                        try:
+                            inline_urls.append(
+                                await asyncio.to_thread(_encode_data_url, kf, "image/jpeg")
+                            )
+                            used_bytes += kf_size
+                        except OSError as exc:
+                            warnings.append(f"keyframe_encode_failed: {exc.__class__.__name__}")
+                    if inline_urls:
+                        meta["image_data_urls"] = inline_urls
+                elif adapter.spec.runtime_type == "c99" and self.settings.openrouter_api_key:
                     try:
                         extracted_text = truncate_utf8_bytes(
                             await self._caption_image(keyframes[0], "image/jpeg")
@@ -1138,68 +1184,65 @@ class MediaService:
 
         now = self._clock()
         await self.enforce_quota_and_ttl(now, reserve_bytes=len(data))
-        await asyncio.to_thread(_write_new_file_atomically, staged_path, data, uid, gid)
-
-        sha = await asyncio.to_thread(_compute_sha256_file, staged_path)
-        duration_s = await self._probe_duration(staged_path)
         derived_dir = self._upload_derived_dir(upload_id)
         stem = Path(safe_basename).stem or "voice"
         mp3_path = derived_dir / f"{stem}.mp3"
 
-        ok, err = await self._normalize_audio_to_mp3(staged_path, mp3_path)
-        if not ok:
-            _unlink_file_size(staged_path)
-            _unlink_file_size(mp3_path)
-            shutil.rmtree(derived_dir, ignore_errors=True)
-            raise MediaProcessingError(
-                f"Audio normalization failed: {self._scrub(err)}",
-                status_code=502,
-            )
-
         try:
+            await asyncio.to_thread(_write_new_file_atomically, staged_path, data, uid, gid)
+            sha = await asyncio.to_thread(_compute_sha256_file, staged_path)
+            duration_s = await self._probe_duration(staged_path)
+
+            ok, err = await self._normalize_audio_to_mp3(staged_path, mp3_path)
+            if not ok:
+                raise MediaProcessingError(
+                    f"Audio normalization failed: {self._scrub(err)}",
+                    status_code=502,
+                )
+
             transcript = await self._transcribe_mp3(mp3_path)
-        except Exception:
+            meta: dict[str, Any] = {
+                "duration_s": duration_s,
+                "normalized_audio_path": str(mp3_path),
+                "thumbnail_url": f"/api/uploads/{upload_id}/preview",
+            }
+            expires_at = now + self.raw_ttl_seconds
+            async with self.db.connect() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO uploads (
+                        id, agent_id, filename, safe_name, mime_type, kind,
+                        size_bytes, received_bytes, sha256, status,
+                        staging_path, agent_visible_path, preview_path,
+                        transcript, extracted_text, metadata_json,
+                        raw_deleted, created_at, completed_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, 'audio', ?, ?, ?, 'ready', ?, ?, ?, ?, '', ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        upload_id,
+                        clean_agent or "voice",
+                        safe_basename,
+                        safe_name,
+                        norm_mime,
+                        len(data),
+                        len(data),
+                        sha,
+                        str(staged_path),
+                        agent_visible_path,
+                        str(mp3_path),
+                        transcript,
+                        json.dumps(meta, separators=(",", ":")),
+                        now,
+                        now,
+                        expires_at,
+                    ),
+                )
+                await conn.commit()
+        except BaseException:
             _unlink_file_size(staged_path)
             _unlink_file_size(mp3_path)
             shutil.rmtree(derived_dir, ignore_errors=True)
             raise
-        meta: dict[str, Any] = {
-            "duration_s": duration_s,
-            "normalized_audio_path": str(mp3_path),
-            "thumbnail_url": f"/api/uploads/{upload_id}/preview",
-        }
-        expires_at = now + self.raw_ttl_seconds
-        async with self.db.connect() as conn:
-            await conn.execute(
-                """
-                INSERT INTO uploads (
-                    id, agent_id, filename, safe_name, mime_type, kind,
-                    size_bytes, received_bytes, sha256, status,
-                    staging_path, agent_visible_path, preview_path,
-                    transcript, extracted_text, metadata_json,
-                    raw_deleted, created_at, completed_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, 'audio', ?, ?, ?, 'ready', ?, ?, ?, ?, '', ?, 0, ?, ?, ?)
-                """,
-                (
-                    upload_id,
-                    clean_agent or "voice",
-                    safe_basename,
-                    safe_name,
-                    norm_mime,
-                    len(data),
-                    len(data),
-                    sha,
-                    str(staged_path),
-                    agent_visible_path,
-                    str(mp3_path),
-                    transcript,
-                    json.dumps(meta, separators=(",", ":")),
-                    now,
-                    now,
-                    expires_at,
-                ),
-            )
-            await conn.commit()
 
         return {
             "transcript": transcript,
@@ -1297,7 +1340,7 @@ class MediaService:
                             and (now - completed_at) >= self.raw_ttl_seconds
                         )
                         or (
-                            status_val == "uploading"
+                            status_val in {"uploading", "processing"}
                             and (now - created_at) >= self.raw_ttl_seconds
                         )
                     )
@@ -1310,7 +1353,11 @@ class MediaService:
 
                         preview_str = str(row["preview_path"] or "")
                         new_preview = "" if preview_str == staging_str else preview_str
-                        new_status = "expired" if status_val == "uploading" else status_val
+                        new_status = (
+                            "expired"
+                            if status_val in {"uploading", "processing"}
+                            else status_val
+                        )
                         await conn.execute(
                             """
                             UPDATE uploads
@@ -1382,14 +1429,14 @@ class MediaService:
                 total_bytes = sum(seen_paths.values())
                 limit = int(self.settings.max_upload_cache_bytes)
 
-                # Pass 2a: evict oldest completed/non-uploading raw staging blobs (keep transcripts).
+                # Pass 2a: evict oldest completed/non-active raw staging blobs (keep transcripts).
                 if total_bytes + reserve > limit:
                     for row in rows:
                         if total_bytes + reserve <= limit:
                             break
                         if int(row["raw_deleted"] or 0) != 0:
                             continue
-                        if str(row["status"]) == "uploading":
+                        if str(row["status"]) in {"uploading", "processing"}:
                             continue
                         uid = str(row["id"])
                         staging_str = str(row["staging_path"] or "")
@@ -1416,6 +1463,8 @@ class MediaService:
                     for row in rows:
                         if total_bytes + reserve <= limit:
                             break
+                        if str(row["status"]) in {"uploading", "processing"}:
+                            continue
                         uid = str(row["id"])
                         ddir = self._upload_derived_dir(uid)
                         if not ddir.is_dir():

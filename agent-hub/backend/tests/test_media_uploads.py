@@ -7,6 +7,7 @@ import io
 import json
 import os
 import stat
+import sys
 import time
 import zipfile
 from collections.abc import AsyncIterator, Sequence
@@ -39,6 +40,7 @@ from app.services.media import (
     MAX_IMAGE_BYTES,
     MAX_VIDEO_BYTES,
     MediaService,
+    _default_command_runner,
 )
 
 ADMIN_USER = "admin"
@@ -628,11 +630,16 @@ async def test_audio_and_video_preprocessing_with_ffmpeg_and_openrouter_mock(
         assert att["agent_visible_path"].endswith("_demo_clip.mp4")
         assert att["transcript"] == "Transcribed synthetic tone"
         assert att["thumbnail_url"] == f"/api/uploads/{uid}/preview"
+        assert len(att["image_data_urls"]) == 6
+        assert all(
+            url.startswith("data:image/jpeg;base64,") for url in att["image_data_urls"]
+        )
 
         # Idempotent second complete returns the exact same AttachmentRef
         done_r2 = await client.post(f"/api/uploads/{uid}/complete", headers=headers)
         assert done_r2.status_code == 200
         assert done_r2.json()["transcript"] == "Transcribed synthetic tone"
+        assert done_r2.json()["image_data_urls"] == att["image_data_urls"]
 
         # Verify exact ffmpeg argv for audio normalization + 6 keyframes
         assert len(ffmpeg_calls) == 2
@@ -683,6 +690,12 @@ async def test_audio_and_video_preprocessing_with_ffmpeg_and_openrouter_mock(
         await asyncio.sleep(0.05)
         assert len(registry["toy"].received_attachments) == 1
         assert registry["toy"].received_attachments[0].transcript == "Transcribed synthetic tone"
+        assert len(registry["toy"].received_attachments[0].image_data_urls) == 6
+        expected_frame_urls = [
+            f"data:image/jpeg;base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
+            for p in sorted(frame_dir.glob("frame_*.jpg"))
+        ]
+        assert registry["toy"].received_attachments[0].image_data_urls == expected_frame_urls
 
         # Now upload an audio file to Belya -> staged under /opt/charness/uploads/...
         ffmpeg_calls.clear()
@@ -986,3 +999,141 @@ async def test_lifespan_reaper_runs_and_stops_cleanly(tmp_path: Path) -> None:
         assert len(reap_calls) >= 2
     task = getattr(app.state, "media_reaper_task", None)
     assert task is None or task.done()
+
+
+async def test_timeout_marks_failed_and_cleans_up_voice_files(tmp_path: Path) -> None:
+    """Command timeout returns 124, marks complete_upload failed (never wedged), and cleans voice files."""
+    # 1. _default_command_runner reaps subprocess and returns (124, b"", b"command timed out")
+    rc, stdout, stderr = await _default_command_runner(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        timeout=0.1,
+    )
+    assert rc == 124
+    assert stdout == b""
+    assert stderr == b"command timed out"
+
+    # 2. complete_upload transitions to 'failed' instead of staying stuck in 'processing'
+    settings = _make_settings(tmp_path)
+    registry = _build_registry(tmp_path)
+    db = Database(settings.db_path)
+    await db.init()
+
+    async def timeout_runner(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        del argv
+        raise TimeoutError("simulated ffmpeg timeout")
+
+    media = MediaService(db, registry, settings, ffmpeg_runner=timeout_runner)
+    try:
+        sess = await media.init_upload("toy", "clip.mp4", "video/mp4", 16)
+        await media.append_chunk(sess.upload_id, 0, b"0123456789abcdef")
+        with pytest.raises(TimeoutError):
+            await media.complete_upload(sess.upload_id)
+
+        async with db.connect() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT status, metadata_json FROM uploads WHERE id = ?",
+                    (sess.upload_id,),
+                )
+            ).fetchone()
+        assert row is not None
+        assert row["status"] == "failed"
+        assert "TimeoutError" in row["metadata_json"]
+
+        # 3. transcribe_voice cleans up staged file and derived dir on timeout
+        before_derived = set((settings.upload_dir / "derived").glob("*"))
+        with pytest.raises(TimeoutError):
+            await media.transcribe_voice("timeout.webm", "audio/webm", b"WEBM")
+        assert not any(
+            p.name.endswith("_timeout.webm") or p.name == "timeout.mp3"
+            for p in settings.upload_dir.rglob("*")
+        )
+        assert set((settings.upload_dir / "derived").glob("*")) == before_derived
+    finally:
+        await media.aclose()
+
+
+async def test_quota_reaper_skips_active_processing_rows_until_ttl(tmp_path: Path) -> None:
+    """Pass 2a and 2b never delete active processing files; Pass 1 expires them only past TTL."""
+    settings = _make_settings(tmp_path, max_upload_cache_bytes=1024)
+    registry = _build_registry(tmp_path)
+    db = Database(settings.db_path)
+    await db.init()
+
+    now_ts = 1_800_000_000.0
+    media = MediaService(db, registry, settings, clock=lambda: now_ts)
+    try:
+        raw_dir = (registry["toy"].spec.host_home / "cache" / "web_uploads").resolve()
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fresh active processing row with raw blob + derived keyframe
+        proc_uid = "a" * 32
+        proc_blob = raw_dir / "aaaaaaaa_active.mp4"
+        proc_blob.write_bytes(b"P" * 2048)
+        proc_derived = settings.upload_dir / "derived" / proc_uid
+        proc_derived.mkdir(parents=True, exist_ok=True)
+        proc_frame = proc_derived / "frame_01.jpg"
+        proc_frame.write_bytes(b"F" * 1024)
+
+        # Fresh ready row competing for quota
+        ready_uid = "b" * 32
+        ready_blob = raw_dir / "bbbbbbbb_ready.mp4"
+        ready_blob.write_bytes(b"R" * 2048)
+
+        async with db.connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO uploads (
+                    id, agent_id, filename, safe_name, mime_type, kind,
+                    size_bytes, received_bytes, status, staging_path,
+                    agent_visible_path, preview_path, transcript, raw_deleted,
+                    created_at, completed_at, expires_at
+                ) VALUES (?, 'toy', 'active.mp4', 'aaaaaaaa_active.mp4', 'video/mp4', 'video',
+                          2048, 2048, 'processing', ?, '/opt/data/cache/web_uploads/aaaaaaaa_active.mp4',
+                          ?, '', 0, ?, NULL, ?)
+                """,
+                (proc_uid, str(proc_blob), str(proc_frame), now_ts - 10, now_ts + 72 * 3600),
+            )
+            await conn.execute(
+                """
+                INSERT INTO uploads (
+                    id, agent_id, filename, safe_name, mime_type, kind,
+                    size_bytes, received_bytes, status, staging_path,
+                    agent_visible_path, preview_path, transcript, raw_deleted,
+                    created_at, completed_at, expires_at
+                ) VALUES (?, 'toy', 'ready.mp4', 'bbbbbbbb_ready.mp4', 'video/mp4', 'video',
+                          2048, 2048, 'ready', ?, '/opt/data/cache/web_uploads/bbbbbbbb_ready.mp4',
+                          ?, 'Keep ready transcript', 0, ?, ?, ?)
+                """,
+                (
+                    ready_uid,
+                    str(ready_blob),
+                    str(ready_blob),
+                    now_ts - 5,
+                    now_ts - 5,
+                    now_ts + 72 * 3600,
+                ),
+            )
+            await conn.commit()
+
+        # Under extreme quota pressure, ready row is evicted while processing row stays intact
+        await media.enforce_quota_and_ttl(now_ts, reserve_bytes=2048)
+        assert not ready_blob.exists()
+        assert proc_blob.exists()
+        assert proc_frame.exists()
+
+        # Once stale past 72h TTL, Pass 1 expires the processing row cleanly
+        await media.enforce_quota_and_ttl(now_ts + 73 * 3600)
+        assert not proc_blob.exists()
+        async with db.connect() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT status, raw_deleted FROM uploads WHERE id = ?",
+                    (proc_uid,),
+                )
+            ).fetchone()
+        assert row is not None
+        assert row["status"] == "expired"
+        assert row["raw_deleted"] == 1
+    finally:
+        await media.aclose()
