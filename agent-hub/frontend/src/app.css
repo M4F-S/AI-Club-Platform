@@ -1731,6 +1731,8 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  max-width: 100%;
+  overflow: hidden;
   min-height: 50px;
   padding: calc(6px + var(--sat)) 14px 6px;
   background: var(--bg-sidebar);
@@ -2938,6 +2940,27 @@ button:disabled {
   /* Keep composer bottom padding flush above bottom nav (avoid double safe-area) */
   .app-shell .composer-wrap {
     padding-bottom: calc(8px + var(--kb-offset));
+  }
+}
+
+@media (max-width: 480px) {
+  .topbar-title,
+  .mini-pill--secondary {
+    display: none;
+  }
+
+  .shell-topbar {
+    gap: 6px;
+    padding: calc(6px + var(--sat)) 8px 6px;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    gap: 6px;
+  }
+
+  .topbar-logout {
+    padding: 4px 7px;
   }
 }
 

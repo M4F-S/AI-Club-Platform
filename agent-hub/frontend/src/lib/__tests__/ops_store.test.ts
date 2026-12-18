@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HubClient } from '../api/client';
@@ -15,6 +17,7 @@ import {
   OpsStore,
   buildSparklinePath,
   computeGaugeTier,
+  parseDeepLink,
   parseNavTabFromUrl,
   resolveRestartableAgentId,
 } from '../stores/ops.svelte';
@@ -385,5 +388,68 @@ describe('OpsStore & Telemetry Helpers', () => {
     expect(parseNavTabFromUrl('?tab=chats')).toBe('chats');
     expect(parseNavTabFromUrl('?tab=invalid')).toBeNull();
     expect(parseNavTabFromUrl('')).toBeNull();
+  });
+
+  it('parses path-based and query deep links while rejecting backslash and cross-origin URLs', () => {
+    expect(parseDeepLink('/vps')).toEqual({ tab: 'vps' });
+    expect(parseDeepLink('/crons')).toEqual({ tab: 'crons' });
+    expect(parseDeepLink('/inbox')).toEqual({ tab: 'inbox' });
+    expect(parseDeepLink('/settings')).toEqual({ tab: 'settings' });
+    expect(parseDeepLink('/agents/toy')).toEqual({ tab: 'chats', agentId: 'toy' });
+    expect(parseDeepLink('/agents/toy/sessions/demo-toy-ops-1')).toEqual({
+      tab: 'chats',
+      agentId: 'toy',
+      sessionId: 'demo-toy-ops-1',
+    });
+    expect(parseDeepLink('/?tab=chats&agent=coin&session=sess-42')).toEqual({
+      tab: 'chats',
+      agentId: 'coin',
+      sessionId: 'sess-42',
+    });
+
+    // Reject backslash bypasses, protocol-relative URLs, external origins, and dangerous schemes
+    expect(parseDeepLink('/\\evil.com')).toBeNull();
+    expect(parseDeepLink('/\\evil.com/vps')).toBeNull();
+    expect(parseDeepLink('//evil.com/inbox')).toBeNull();
+    expect(parseDeepLink('https://evil.com/?tab=inbox')).toBeNull();
+    expect(parseDeepLink('javascript:alert(1)')).toBeNull();
+    expect(parseNavTabFromUrl('/\\evil.com')).toBeNull();
+    expect(parseNavTabFromUrl('//evil.com/vps')).toBeNull();
+  });
+
+  it('validates Service Worker resolveSafeTargetUrl rejects backslash/origin bypasses and maps deep links', () => {
+    const swPath = resolve(process.cwd(), 'public/sw.js');
+    const swSource = readFileSync(swPath, 'utf8');
+    const fakeSelf = {
+      location: { origin: 'https://hub.example.test' },
+      addEventListener: vi.fn(),
+      skipWaiting: vi.fn(),
+      clients: { claim: vi.fn(), matchAll: vi.fn(), openWindow: vi.fn() },
+      registration: { showNotification: vi.fn() },
+    };
+
+    const runSw = new Function('self', `${swSource}\nreturn resolveSafeTargetUrl;`) as (
+      s: typeof fakeSelf,
+    ) => (rawUrl: unknown) => string;
+    const resolveSafeTargetUrl = runSw(fakeSelf);
+
+    // Backslash & cross-origin escape vectors must fall back to /?tab=inbox
+    expect(resolveSafeTargetUrl('/\\evil.com')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('/\\evil.com/vps')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('//evil.com/inbox')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('https://evil.com/?tab=inbox')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('javascript:alert(1)')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('')).toBe('/?tab=inbox');
+
+    // Valid path-based and query-based deep links map cleanly to SPA targets
+    expect(resolveSafeTargetUrl('/?tab=inbox')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('/vps')).toBe('/?tab=vps');
+    expect(resolveSafeTargetUrl('/crons')).toBe('/?tab=crons');
+    expect(resolveSafeTargetUrl('/inbox')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('/settings')).toBe('/?tab=settings');
+    expect(resolveSafeTargetUrl('/agents/toy')).toBe('/?tab=chats&agent=toy');
+    expect(resolveSafeTargetUrl('/agents/toy/sessions/demo-toy-ops-1')).toBe(
+      '/?tab=chats&agent=toy&session=demo-toy-ops-1',
+    );
   });
 });

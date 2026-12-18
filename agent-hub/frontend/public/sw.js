@@ -9,10 +9,52 @@ self.addEventListener('activate', (event) => {
 });
 
 function resolveSafeTargetUrl(rawUrl) {
-  if (typeof rawUrl === 'string' && rawUrl.startsWith('/') && !rawUrl.startsWith('//')) {
-    return rawUrl;
+  if (typeof rawUrl !== 'string') {
+    return '/?tab=inbox';
   }
-  return '/?tab=inbox';
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\')
+  ) {
+    return '/?tab=inbox';
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed, self.location.origin);
+  } catch {
+    return '/?tab=inbox';
+  }
+  if (parsed.origin !== self.location.origin) {
+    return '/?tab=inbox';
+  }
+
+  const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  if (pathname === '/vps' || pathname.startsWith('/vps/')) {
+    return '/?tab=vps';
+  }
+  if (pathname === '/crons' || pathname.startsWith('/crons/')) {
+    return '/?tab=crons';
+  }
+  if (pathname === '/inbox' || pathname.startsWith('/inbox/')) {
+    return '/?tab=inbox';
+  }
+  if (pathname === '/settings' || pathname.startsWith('/settings/')) {
+    return '/?tab=settings';
+  }
+  const agentMatch = pathname.match(/^\/agents\/([^/]+)(?:\/sessions\/([^/]+))?$/);
+  if (agentMatch) {
+    const params = new URLSearchParams({ tab: 'chats', agent: decodeURIComponent(agentMatch[1]) });
+    if (agentMatch[2]) {
+      params.set('session', decodeURIComponent(agentMatch[2]));
+    }
+    return `/?${params.toString()}`;
+  }
+
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 
 self.addEventListener('push', (event) => {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import CalendarClock from 'lucide-svelte/icons/calendar-clock';
   import Inbox from 'lucide-svelte/icons/inbox';
   import LogOut from 'lucide-svelte/icons/log-out';
@@ -14,7 +15,8 @@
   import {
     formatBytes,
     formatRelativeTime,
-    parseNavTabFromUrl,
+    parseDeepLink,
+    type DeepLinkTarget,
     type NavTab,
     type OpsStore,
   } from '../lib/stores/ops.svelte';
@@ -46,17 +48,40 @@
     { id: 'settings', label: 'Settings' },
   ];
 
-  // Deep-link initial tab (e.g. from Service Worker notification click /?tab=inbox)
+  async function applyDeepLink(target: DeepLinkTarget | null): Promise<void> {
+    if (!target) return;
+    activeTab = target.tab;
+    mobileSidebarOpen = false;
+    if (target.tab === 'chats' && target.agentId) {
+      if (chat.agents.length === 0) {
+        await chat.loadAgents();
+      }
+      await chat.selectAgent(target.agentId);
+      if (target.sessionId) {
+        await chat.selectSession(target.sessionId);
+      }
+    }
+  }
+
+  // Deep-link initial tab/session (e.g. from Service Worker notification click)
   $effect(() => {
     if (typeof window === 'undefined') return;
-    const urlTab = parseNavTabFromUrl(window.location.search);
-    if (urlTab) {
-      activeTab = urlTab;
+    const initial = parseDeepLink(
+      `${window.location.pathname}${window.location.search}`,
+      window.location.origin,
+    );
+    if (initial) {
+      untrack(() => {
+        void applyDeepLink(initial);
+      });
     }
 
     const onPopState = () => {
-      const next = parseNavTabFromUrl(window.location.search);
-      if (next) activeTab = next;
+      const next = parseDeepLink(
+        `${window.location.pathname}${window.location.search}`,
+        window.location.origin,
+      );
+      if (next) void applyDeepLink(next);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -80,14 +105,16 @@
     };
   });
 
-  // Load tab data lazily on switch & start background telemetry polling
+  // Boot initial data & background polling strictly keyed on auth.authenticated
   $effect(() => {
     if (!auth.authenticated) return;
-    void chat.loadAgents();
-    void ops.loadVpsMetrics();
-    void ops.loadInbox();
-    void ops.loadCrons();
-    ops.startPolling(15_000);
+    untrack(() => {
+      void chat.loadAgents();
+      void ops.loadVpsMetrics();
+      void ops.loadInbox();
+      void ops.loadCrons();
+      ops.startPolling(15_000);
+    });
     return () => {
       ops.stopPolling();
     };
@@ -105,28 +132,19 @@
     }
     if (typeof window !== 'undefined' && typeof window.history?.replaceState === 'function') {
       const url = new URL(window.location.href);
+      url.pathname = '/';
       url.searchParams.set('tab', tab);
+      url.searchParams.delete('agent');
+      url.searchParams.delete('session');
       window.history.replaceState({}, '', url.toString());
     }
   }
 
   async function handleInboxLink(linkUrl: string): Promise<void> {
-    if (linkUrl.startsWith('/vps')) {
-      selectTab('vps');
-      return;
-    }
-    if (linkUrl.startsWith('/crons')) {
-      selectTab('crons');
-      return;
-    }
-    const agentMatch = linkUrl.match(/^\/agents\/([^/]+)(?:\/sessions\/([^/]+))?/);
-    if (agentMatch) {
-      const [, agentId, sessionId] = agentMatch;
-      selectTab('chats');
-      await chat.selectAgent(agentId);
-      if (sessionId) {
-        await chat.selectSession(sessionId);
-      }
+    const parsed = parseDeepLink(linkUrl);
+    if (parsed) {
+      selectTab(parsed.tab);
+      await applyDeepLink(parsed);
       return;
     }
     selectTab('chats');
@@ -190,10 +208,10 @@
           <span class={`mini-pill ${ops.cpuTier} mono`}>
             CPU {ops.metrics.cpu_pct.toFixed(0)}%
           </span>
-          <span class={`mini-pill ${ops.memTier} mono`}>
+          <span class={`mini-pill mini-pill--secondary ${ops.memTier} mono`}>
             RAM {formatBytes(ops.metrics.mem_used_bytes)}
           </span>
-          <span class={`mini-pill ${ops.diskTier} mono`}>
+          <span class={`mini-pill mini-pill--secondary ${ops.diskTier} mono`}>
             SSD {ops.metrics.disk_pct.toFixed(0)}%
           </span>
         </button>

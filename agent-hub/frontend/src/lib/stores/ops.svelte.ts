@@ -161,20 +161,90 @@ export function buildSparklinePath(
   return { line, area };
 }
 
-export function parseNavTabFromUrl(search: string): NavTab | null {
-  if (!search) return null;
-  const params = new URLSearchParams(search.startsWith('?') ? search : `?${search}`);
-  const tab = (params.get('tab') ?? '').trim().toLowerCase();
-  if (
-    tab === 'chats' ||
-    tab === 'inbox' ||
-    tab === 'vps' ||
-    tab === 'crons' ||
-    tab === 'settings'
-  ) {
-    return tab;
+export interface DeepLinkTarget {
+  tab: NavTab;
+  agentId?: string;
+  sessionId?: string;
+}
+
+const VALID_NAV_TABS: ReadonlySet<string> = new Set([
+  'chats',
+  'inbox',
+  'vps',
+  'crons',
+  'settings',
+]);
+
+function isNavTab(value: string): value is NavTab {
+  return VALID_NAV_TABS.has(value);
+}
+
+export function parseDeepLink(
+  rawUrl: string,
+  baseOrigin = 'https://hub.local',
+): DeepLinkTarget | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes('\\') || trimmed.startsWith('//')) {
+    return null;
+  }
+
+  let candidate = trimmed;
+  if (trimmed.startsWith('?')) {
+    candidate = `/${trimmed}`;
+  } else if (!trimmed.startsWith('/')) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate, baseOrigin);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== baseOrigin) {
+    return null;
+  }
+
+  const rawTab = (parsed.searchParams.get('tab') ?? '').trim().toLowerCase();
+  if (isNavTab(rawTab)) {
+    const agentId = parsed.searchParams.get('agent')?.trim() || undefined;
+    const sessionId = parsed.searchParams.get('session')?.trim() || undefined;
+    const result: DeepLinkTarget = { tab: rawTab };
+    if (agentId) result.agentId = agentId;
+    if (sessionId) result.sessionId = sessionId;
+    return result;
+  }
+
+  const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  if (pathname === '/vps' || pathname.startsWith('/vps/')) {
+    return { tab: 'vps' };
+  }
+  if (pathname === '/crons' || pathname.startsWith('/crons/')) {
+    return { tab: 'crons' };
+  }
+  if (pathname === '/inbox' || pathname.startsWith('/inbox/')) {
+    return { tab: 'inbox' };
+  }
+  if (pathname === '/settings' || pathname.startsWith('/settings/')) {
+    return { tab: 'settings' };
+  }
+  const agentMatch = pathname.match(/^\/agents\/([^/]+)(?:\/sessions\/([^/]+))?$/);
+  if (agentMatch) {
+    const target: DeepLinkTarget = {
+      tab: 'chats',
+      agentId: decodeURIComponent(agentMatch[1]),
+    };
+    if (agentMatch[2]) {
+      target.sessionId = decodeURIComponent(agentMatch[2]);
+    }
+    return target;
   }
   return null;
+}
+
+export function parseNavTabFromUrl(searchOrUrl: string): NavTab | null {
+  return parseDeepLink(searchOrUrl)?.tab ?? null;
 }
 
 function formatOpsError(err: unknown): string {
