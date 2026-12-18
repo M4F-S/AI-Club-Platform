@@ -107,8 +107,13 @@ def estimate_tokens(text: str) -> int:
     return max((len(text) + 3) // 4, len(text.split()))
 
 
+def _normalize_newlines(text: str) -> str:
+    """Normalize CRLF and CR line endings to LF before fence stripping, validation, and hashing."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _strip_outer_markdown_fence(text: str) -> str:
-    cleaned = text.strip()
+    cleaned = _normalize_newlines(text).strip()
     if _FENCE_OPEN_RE.match(cleaned) and _FENCE_CLOSE_RE.search(cleaned):
         unwrapped = _FENCE_OPEN_RE.sub("", cleaned, count=1)
         unwrapped = _FENCE_CLOSE_RE.sub("", unwrapped, count=1).strip()
@@ -122,14 +127,15 @@ def validate_handoff_markdown(markdown: str) -> None:
     if not isinstance(markdown, str) or not markdown.strip():
         raise HandoffValidationError("Handoff markdown is empty")
 
+    normalized = _normalize_newlines(markdown)
     matches: list[tuple[str, int, int]] = []
     search_start = 0
     for heading in REQUIRED_HEADINGS:
         pattern = re.compile(rf"^{re.escape(heading)}[ \t]*$", re.MULTILINE)
-        match = pattern.search(markdown, pos=search_start)
+        match = pattern.search(normalized, pos=search_start)
         if match is None:
             # Check if present out of order for a clearer error message.
-            if pattern.search(markdown) is not None:
+            if pattern.search(normalized) is not None:
                 raise HandoffValidationError(
                     f"Mandatory heading {heading!r} appears out of required order"
                 )
@@ -138,8 +144,8 @@ def validate_handoff_markdown(markdown: str) -> None:
         search_start = match.end()
 
     for idx, (heading, _, end_pos) in enumerate(matches):
-        next_start = matches[idx + 1][1] if idx + 1 < len(matches) else len(markdown)
-        body = markdown[end_pos:next_start].strip()
+        next_start = matches[idx + 1][1] if idx + 1 < len(matches) else len(normalized)
+        body = normalized[end_pos:next_start].strip()
         if not body or _DIVIDER_ONLY_RE.fullmatch(body):
             raise HandoffValidationError(
                 f"Mandatory handoff section {heading!r} must contain non-empty content"
@@ -624,8 +630,10 @@ class HandoffService:
         ]
 
         raw_markdown = await self._call_synthesizer(messages)
-        # Scrub AGAIN before validation, hashing, disk write, or DB storage.
-        cleaned_markdown = _strip_outer_markdown_fence(self._scrub(raw_markdown))
+        # Scrub and normalize line endings before fence stripping, validation, hashing, and disk write.
+        cleaned_markdown = _strip_outer_markdown_fence(
+            _normalize_newlines(self._scrub(raw_markdown))
+        )
         validate_handoff_markdown(cleaned_markdown)
         sha256_hex = hashlib.sha256(cleaned_markdown.encode("utf-8")).hexdigest()
         return cleaned_markdown, sha256_hex, was_compacted
@@ -889,7 +897,8 @@ class HandoffService:
             )
             await conn.commit()
 
-        # Phase 3/4: Non-destructively archive source session + create linked child session.
+        # Phase 3/4: Create fresh linked child session BEFORE archiving source session
+        # so a failed create_session never leaves the operator with an archived source and no child.
         yield {
             "event": "handoff.phase",
             "phase": 3,
@@ -900,12 +909,12 @@ class HandoffService:
             "file_path": str(written_path),
             "sha256": sha256_hex,
         }
-        await adapter.archive_session(clean_sid, archived=True)
         child_title = _extract_objective_title(markdown, clean_sid)
         new_session = await adapter.create_session(
             title=child_title,
             parent_session_id=clean_sid,
         )
+        await adapter.archive_session(clean_sid, archived=True)
 
         async with self.db.connect() as conn:
             await conn.execute(
@@ -1020,7 +1029,7 @@ class HandoffService:
     ) -> HandoffRecord:
         """Scrub, validate 5 headings, atomically rewrite disk file, and update SQLite."""
         existing = await self.get_handoff(handoff_id)
-        cleaned_markdown = self._scrub(markdown).strip()
+        cleaned_markdown = _normalize_newlines(self._scrub(markdown)).strip()
         validate_handoff_markdown(cleaned_markdown)
         new_sha256 = hashlib.sha256(cleaned_markdown.encode("utf-8")).hexdigest()
 

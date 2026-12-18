@@ -760,3 +760,90 @@ async def test_handoff_routes_manual_auto_resume_list_get_and_put(
     await app.state.media_service.aclose()
     await handoff_service.aclose()
     await run_manager.aclose()
+
+
+async def test_crlf_fenced_synthesis_and_put_update_normalize_and_validate(
+    tmp_path: Path,
+) -> None:
+    """CRLF/CR line endings in fenced LLM output or PUT updates must normalize and validate cleanly."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.db_path)
+    await db.init()
+
+    adapter = _make_adapter(tmp_path, session_id="sess-crlf-01")
+    registry = {adapter.spec.id: adapter}
+    run_manager = RunManager(db, registry, settings)
+
+    crlf_fenced = (
+        "```markdown\r\n"
+        + VALID_HANDOFF_MARKDOWN.replace("\n", "\r\n")
+        + "\r\n```"
+    )
+
+    async def crlf_synth(messages: list[dict[str, str]]) -> str:
+        del messages
+        return crlf_fenced
+
+    service = HandoffService(db, registry, run_manager, settings, synthesizer=crlf_synth)
+    try:
+        record = await service.create_handoff("toy", "sess-crlf-01")
+        assert "\r" not in record.markdown
+        assert record.markdown.startswith("# 1. Active Objective\n")
+        disk_bytes = Path(record.file_path).read_bytes()
+        assert b"\r" not in disk_bytes
+        assert hashlib.sha256(disk_bytes).hexdigest() == record.sha256
+
+        # Also verify CRLF edits via update_handoff normalize cleanly before validation & hashing
+        crlf_edited = VALID_HANDOFF_MARKDOWN.replace("22:00 UTC", "23:45 UTC").replace("\n", "\r\n")
+        updated = await service.update_handoff(record.id, crlf_edited)
+        assert "\r" not in updated.markdown
+        assert "23:45 UTC" in updated.markdown
+        updated_bytes = Path(updated.file_path).read_bytes()
+        assert b"\r" not in updated_bytes
+        assert hashlib.sha256(updated_bytes).hexdigest() == updated.sha256
+    finally:
+        await service.aclose()
+        await run_manager.aclose()
+
+
+async def test_auto_resume_keeps_source_unarchived_if_create_session_fails(
+    tmp_path: Path,
+) -> None:
+    """If create_session raises during Phase 3, source session MUST remain unarchived."""
+    settings = _make_settings(tmp_path)
+    db = Database(settings.db_path)
+    await db.init()
+
+    source_sid = "sess-create-fail-01"
+    adapter = _make_adapter(tmp_path, session_id=source_sid)
+
+    async def failing_create_session(
+        title: str = "", parent_session_id: str | None = None
+    ) -> SessionSummary:
+        del title, parent_session_id
+        raise RuntimeError("upstream create_session failed")
+
+    adapter.create_session = failing_create_session  # type: ignore[method-assign]
+    registry = {adapter.spec.id: adapter}
+    run_manager = RunManager(db, registry, settings)
+
+    async def good_synth(messages: list[dict[str, str]]) -> str:
+        del messages
+        return VALID_HANDOFF_MARKDOWN
+
+    service = HandoffService(db, registry, run_manager, settings, synthesizer=good_synth)
+    try:
+        seen_phases: list[int] = []
+        with pytest.raises(RuntimeError, match="upstream create_session failed"):
+            async for ev in service.auto_resume_with_handoff("toy", source_sid):
+                if ev.get("event") == "handoff.phase":
+                    seen_phases.append(int(ev["phase"]))
+
+        assert seen_phases == [1, 2, 3]
+        assert adapter.sessions[0].archived is False
+        assert adapter.archived_calls == []
+        assert adapter.started_prompts == []
+    finally:
+        await service.aclose()
+        await run_manager.aclose()
+
