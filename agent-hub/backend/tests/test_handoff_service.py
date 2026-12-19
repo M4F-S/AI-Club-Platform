@@ -891,3 +891,17 @@ def test_atomic_write_verified_chmods_and_chowns_handoff_dir_as_root(
     assert file_chowns[0][1:] == (10000, 10000)
 
 
+
+
+def test_extract_objective_title_strips_inline_markdown() -> None:
+    from app.services.handoff import _extract_objective_title
+
+    md = (
+        "# 1. Active Objective\n"
+        "- Confirm session liveness for **Toy** (`toy`, [docs](https://example.com)) cleanly.\n"
+    )
+    title = _extract_objective_title(md, "api_123456")
+    assert "**" not in title
+    assert "`" not in title
+    assert "https://example.com" not in title
+    assert title.startswith("Resumed: Confirm session liveness for Toy")

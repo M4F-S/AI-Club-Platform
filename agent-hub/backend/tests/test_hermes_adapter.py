@@ -829,3 +829,123 @@ async def test_concurrent_poll_timeout_and_protocol_error_do_not_abort_active_ss
             await asyncio.gather(sse_task, return_exceptions=True)
         await adapter.aclose()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_hermes_data_list_envelope_archived_merge_and_usage_fallback(tmp_path: Path) -> None:
+    """Verify Hermes v0.21.6 {'object':'list','data':[...]} parsing, archived DB merge, and live usage emission."""
+    from app.adapters.base import resolve_model_context_limit
+    from app.adapters.hermes import load_hermes_configured_model
+
+    home = tmp_path / "toy-home"
+    home.mkdir()
+    (home / ".env").write_text("API_SERVER_KEY=test-key-123\n", encoding="utf-8")
+    (home / "config.yaml").write_text(
+        "model:\n  provider: opencode-go\nproviders:\n  opencode-go:\n    default_model: deepseek-v4.1-flash\n",
+        encoding="utf-8",
+    )
+    assert load_hermes_configured_model(home) == "deepseek-v4.1-flash"
+    assert resolve_model_context_limit("deepseek-v4.1-flash") == 1_000_000
+
+    db_path = home / "state.db"
+    _create_state_db(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO sessions (id, title, model, started_at, last_activity_at, message_count, input_tokens, output_tokens, archived)
+            VALUES ('api_active_1', 'Active Session', 'deepseek-v4.1-flash', 1000.0, 1050.0, 2, 18000, 250, 0)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO sessions (id, title, model, started_at, last_activity_at, message_count, input_tokens, output_tokens, archived)
+            VALUES ('api_arch_1', 'Archived Parent', 'deepseek-v4.1-flash', 900.0, 950.0, 4, 42000, 600, 1)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    async def handle_health(_req: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "version": "0.21.6"})
+
+    async def handle_sessions(_req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "object": "list",
+                "data": [
+                    {
+                        "id": "api_active_1",
+                        "title": "Active Session",
+                        "model": "deepseek-v4.1-flash",
+                        "started_at": 1000.0,
+                        "message_count": 2,
+                    }
+                ],
+            }
+        )
+
+    async def handle_start_run(_req: web.Request) -> web.Response:
+        return web.json_response({"run_id": "upstream-run-99"})
+
+    async def handle_events(req: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+        await resp.write(b'event: message.delta\ndata: {"delta": "Ready"}\n\n')
+        await resp.write(b'event: run.completed\ndata: {"output": "Ready"}\n\n')
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/health", handle_health)
+    app.router.add_get("/api/sessions", handle_sessions)
+    app.router.add_post("/v1/runs", handle_start_run)
+    app.router.add_get("/v1/runs/{run_id}/events", handle_events)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    spec = AgentSpec(
+        id="toy",
+        name="Toy",
+        role="Main VPS Ops",
+        runtime_type="hermes",
+        host_home=home,
+        container_mount="/opt/data",
+        uid=10000,
+        gid=10000,
+        context_limit=128_000,
+        container_name="hermes-agent",
+    )
+    adapter = HermesAdapter(
+        spec=spec,
+        pid_resolver=lambda _c: 1234,
+        dialer=lambda _pid, p: socket.create_connection(("127.0.0.1", p), timeout=5.0),
+        port=port,
+    )
+    try:
+        st = await adapter.get_status()
+        assert st.online is True
+        assert st.model == "deepseek-v4.1-flash"
+        assert adapter.spec.context_limit == 1_000_000
+
+        active_sessions = await adapter.list_sessions(include_archived=False)
+        assert [s.id for s in active_sessions] == ["api_active_1"]
+        assert active_sessions[0].usage.context_limit == 1_000_000
+        assert active_sessions[0].usage.context_tokens == 18250
+
+        all_sessions = await adapter.list_sessions(include_archived=True)
+        assert {"api_active_1", "api_arch_1"}.issubset({s.id for s in all_sessions})
+
+        events = [ev async for ev in adapter.stream_turn("api_active_1", "ping")]
+        ev_types = [e.event_type for e in events]
+        assert ev_types == ["text.delta", "usage.updated", "run.completed"]
+        assert events[1].data["context_tokens"] == 18250
+        assert events[1].data["context_limit"] == 1_000_000
+    finally:
+        await adapter.aclose()
+        await runner.cleanup()

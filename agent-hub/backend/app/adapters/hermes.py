@@ -35,6 +35,7 @@ from app.adapters.base import (
     SessionSummary,
     TokenUsage,
     TranscriptTurn,
+    resolve_model_context_limit,
     sanitize_upload_filename,
     validate_approval_choice,
 )
@@ -137,6 +138,58 @@ def docker_pid_resolver(container_name: str) -> int:
     finally:
         if client is not None:
             client.close()
+
+
+def load_hermes_configured_model(host_home: Path) -> str:
+    """Best-effort read of the active Hermes model from config.yaml or state.db."""
+    home = Path(host_home)
+    cfg_path = home / "config.yaml"
+    if cfg_path.is_file():
+        try:
+            lines = cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            in_model_block = False
+            for raw in lines:
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if raw.startswith("model:"):
+                    val = raw.split(":", 1)[1].strip().strip("'\"")
+                    if val and not val.startswith("{"):
+                        return val
+                    in_model_block = True
+                    continue
+                if in_model_block:
+                    if not raw[0].isspace():
+                        in_model_block = False
+                    elif stripped.startswith("default:"):
+                        val = stripped.split(":", 1)[1].strip().strip("'\"")
+                        if val:
+                            return val
+                if stripped.startswith("default_model:"):
+                    val = stripped.split(":", 1)[1].strip().strip("'\"")
+                    if val:
+                        return val
+        except OSError:
+            pass
+
+    db_path = home / "state.db"
+    if db_path.is_file():
+        import sqlite3
+
+        try:
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT model FROM sessions WHERE model IS NOT NULL AND model != '' "
+                    "ORDER BY started_at DESC LIMIT 1"
+                ).fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+    return ""
 
 
 def load_hermes_api_key(host_home: Path) -> str:
@@ -800,12 +853,21 @@ class HermesAdapter(AgentAdapter):
             pid = self._transport.cached_pid
             if not isinstance(payload, dict):
                 payload = {}
+            model = str(payload.get("model") or "").strip()
+            if not model:
+                model = load_hermes_configured_model(self.spec.host_home)
+            if model:
+                resolved_limit = resolve_model_context_limit(
+                    model, default=self.spec.context_limit
+                )
+                if resolved_limit > self.spec.context_limit:
+                    self.spec.context_limit = resolved_limit
             return AgentStatus(
                 agent_id=self.spec.id,
                 online=True,
                 runtime_type=self.spec.runtime_type,
                 pid=pid,
-                model=str(payload.get("model") or ""),
+                model=model,
                 version=str(payload.get("version") or ""),
                 active_session_id=str(payload.get("active_session_id") or ""),
                 detail=str(payload.get("status") or "ok"),
@@ -816,25 +878,34 @@ class HermesAdapter(AgentAdapter):
                 online=False,
                 runtime_type=self.spec.runtime_type,
                 pid=None,
+                model=load_hermes_configured_model(self.spec.host_home),
                 detail=str(exc),
             )
 
     async def list_sessions(self, include_archived: bool = False) -> list[SessionSummary]:
         payload = await self._request_json("GET", "/api/sessions")
-        raw_items = (
-            payload.get("sessions", []) if isinstance(payload, dict) else payload
-        )
-        if not isinstance(raw_items, list):
+        if isinstance(payload, dict):
+            if isinstance(payload.get("sessions"), list):
+                raw_items = payload["sessions"]
+            elif isinstance(payload.get("data"), list):
+                raw_items = payload["data"]
+            else:
+                raw_items = []
+        elif isinstance(payload, list):
+            raw_items = payload
+        else:
             raw_items = []
 
         db_rows = await self._read_session_rows_from_db()
         sessions: list[SessionSummary] = []
+        seen_ids: set[str] = set()
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
             sid = str(item.get("id") or item.get("session_id") or "")
             if not sid:
                 continue
+            seen_ids.add(sid)
             db_entry = db_rows.get(sid)
             db_row = db_entry[0] if db_entry else {}
             active_msg_tokens = db_entry[1] if db_entry else 0
@@ -875,6 +946,32 @@ class HermesAdapter(AgentAdapter):
                     archived=archived,
                 )
             )
+
+        # Hermes GET /api/sessions omits archived sessions; merge them from state.db when requested.
+        if include_archived:
+            for sid, (db_row, active_msg_tokens) in db_rows.items():
+                if sid in seen_ids:
+                    continue
+                if not bool(db_row.get("archived", False)):
+                    continue
+                sessions.append(
+                    SessionSummary(
+                        id=sid,
+                        agent_id=self.spec.id,
+                        title=str(db_row.get("title") or ""),
+                        parent_session_id=(
+                            str(db_row["parent_session_id"])
+                            if db_row.get("parent_session_id")
+                            else None
+                        ),
+                        updated_at=_coerce_timestamp(
+                            db_row.get("last_activity_at") or db_row.get("started_at")
+                        ),
+                        message_count=int(db_row.get("message_count") or 0),
+                        usage=self._row_to_token_usage(db_row, active_msg_tokens),
+                        archived=True,
+                    )
+                )
 
         sessions.sort(key=lambda s: s.updated_at, reverse=True)
         return sessions
@@ -1089,6 +1186,31 @@ class HermesAdapter(AgentAdapter):
         event_name = ""
         data_lines: list[str] = []
         saw_terminal = False
+        saw_usage = False
+
+        async def _emit_state_db_usage() -> RunStreamEvent | None:
+            try:
+                usage = await self.get_session_usage(session_id)
+            except Exception:
+                return None
+            if (
+                usage.context_tokens <= 0
+                and usage.input_tokens <= 0
+                and usage.output_tokens <= 0
+            ):
+                return None
+            return RunStreamEvent(
+                "usage.updated",
+                {
+                    "context_tokens": usage.context_tokens,
+                    "context_limit": usage.context_limit,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cached_tokens": usage.cached_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
+                    "estimated_cost_usd": usage.estimated_cost_usd,
+                },
+            )
 
         try:
             async with self._client.stream(
@@ -1110,12 +1232,26 @@ class HermesAdapter(AgentAdapter):
                         event_name = ""
                         data_lines = []
                         if is_done:
+                            if not saw_usage:
+                                usage_ev = await _emit_state_db_usage()
+                                if usage_ev is not None:
+                                    saw_usage = True
+                                    yield usage_ev
                             if not saw_terminal:
                                 saw_terminal = True
                                 yield RunStreamEvent("run.completed", {})
                             return
                         if event is not None:
-                            if event.event_type in {"run.completed", "run.failed"}:
+                            if event.event_type == "usage.updated":
+                                saw_usage = True
+                            elif event.event_type == "run.completed":
+                                if not saw_usage:
+                                    usage_ev = await _emit_state_db_usage()
+                                    if usage_ev is not None:
+                                        saw_usage = True
+                                        yield usage_ev
+                                saw_terminal = True
+                            elif event.event_type == "run.failed":
                                 saw_terminal = True
                             yield event
                         continue
@@ -1149,8 +1285,16 @@ class HermesAdapter(AgentAdapter):
         if data_lines or event_name:
             event, is_done = self._normalize_sse_event(event_name, data_lines)
             if is_done and not saw_terminal:
+                if not saw_usage:
+                    usage_ev = await _emit_state_db_usage()
+                    if usage_ev is not None:
+                        yield usage_ev
                 yield RunStreamEvent("run.completed", {})
             elif event is not None:
+                if event.event_type == "run.completed" and not saw_usage:
+                    usage_ev = await _emit_state_db_usage()
+                    if usage_ev is not None:
+                        yield usage_ev
                 yield event
 
     async def submit_approval(self, run_id: str, request_id: str, choice: str) -> None:

@@ -1137,6 +1137,31 @@ export class ChatStore {
         // Stream the Turn-1 readiness confirmation from the seed run
         if (finalEvent.seed_run_id) {
           await this.streamExistingRun(finalEvent.seed_run_id);
+          // Sync post-seed session usage & message count from backend
+          try {
+            const detail = await this.client.getSessionDetail(agentId, newSessionId);
+            if (this.activeAgentId === agentId && this.activeSession?.id === newSessionId) {
+              if (detail.usage.context_tokens > this.tokenUsage.context_tokens) {
+                this.tokenUsage = buildTokenUsageView(detail.usage, this.getContextLimit());
+              }
+              this.activeSession = {
+                ...this.activeSession,
+                message_count: Math.max(
+                  this.activeSession.message_count,
+                  detail.session?.message_count ?? detail.transcript.length,
+                ),
+                usage:
+                  detail.usage.context_tokens > this.tokenUsage.context_tokens
+                    ? detail.usage
+                    : this.activeSession.usage,
+              };
+              this.sessions = this.sessions.map((s) =>
+                s.id === newSessionId && this.activeSession ? { ...this.activeSession } : s,
+              );
+            }
+          } catch {
+            // Keep streamed UI state if post-seed detail refresh fails transiently
+          }
         }
       }
 

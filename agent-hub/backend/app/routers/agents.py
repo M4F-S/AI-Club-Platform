@@ -18,6 +18,7 @@ from app.adapters.base import (
     AttachmentRef,
     SessionSummary,
     TokenUsage,
+    resolve_model_context_limit,
 )
 from app.auth import Principal, require_principal
 from app.config import Settings
@@ -98,12 +99,17 @@ async def _poll_agent_entry(
             runtime_type=adapter.spec.runtime_type,
             detail=scrub_secrets(str(exc), extra_secrets=extra),
         )
+    effective_limit = adapter.spec.context_limit
+    if st.model and adapter.spec.runtime_type != "c99":
+        effective_limit = max(
+            effective_limit, resolve_model_context_limit(st.model, default=effective_limit)
+        )
     return {
         "id": adapter.spec.id,
         "name": adapter.spec.name,
         "role": adapter.spec.role,
         "runtime_type": adapter.spec.runtime_type,
-        "context_limit": adapter.spec.context_limit,
+        "context_limit": effective_limit,
         "online": st.online,
         "pid": st.pid,
         "model": st.model,
@@ -234,6 +240,21 @@ async def list_agents(
     return {"agents": list(entries)}
 
 
+async def _handoff_parent_map(db: Database, agent_id: str) -> dict[str, str]:
+    """Map resumed child session_id -> source_session_id from durable hub.db handoffs."""
+    async with db.connect() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT target_session_id, source_session_id
+            FROM handoffs
+            WHERE agent_id = ? AND target_session_id != ''
+            """,
+            (agent_id,),
+        )
+        rows = await cursor.fetchall()
+    return {str(r["target_session_id"]): str(r["source_session_id"]) for r in rows}
+
+
 @router.get("/{agent_id}/sessions")
 async def list_agent_sessions(
     agent_id: str,
@@ -244,14 +265,22 @@ async def list_agent_sessions(
     """List normalized sessions for the specified agent."""
     del principal
     settings: Settings = request.app.state.settings
+    db: Database = request.app.state.db
     try:
         adapter = _get_adapter(request, agent_id)
         sessions = await adapter.list_sessions(include_archived=include_archived)
+        parent_map = await _handoff_parent_map(db, agent_id)
     except Exception as exc:
         raise_http_for_hub_error(exc, settings)
+    serialized: list[dict[str, Any]] = []
+    for s in sessions:
+        entry = _serialize_session(s)
+        if not entry["parent_session_id"] and s.id in parent_map:
+            entry["parent_session_id"] = parent_map[s.id]
+        serialized.append(entry)
     return {
         "agent_id": agent_id,
-        "sessions": [_serialize_session(s) for s in sessions],
+        "sessions": serialized,
     }
 
 
@@ -299,11 +328,16 @@ async def get_agent_session_detail(
         raise_http_for_hub_error(exc, settings)
 
     session_meta: dict[str, Any] | None = None
+    db: Database = request.app.state.db
     try:
         sessions = await adapter.list_sessions(include_archived=True)
         match = next((s for s in sessions if s.id == clean_sid), None)
         if match is not None:
             session_meta = _serialize_session(match)
+            if not session_meta["parent_session_id"]:
+                parent_map = await _handoff_parent_map(db, agent_id)
+                if clean_sid in parent_map:
+                    session_meta["parent_session_id"] = parent_map[clean_sid]
     except (AgentOfflineError, AgentUpstreamError):
         session_meta = None
 

@@ -324,15 +324,24 @@ def _sanitize_session_tag(session_id: str) -> str:
     return (cleaned[:8] or "session").lower()
 
 
+def _strip_inline_markdown(text: str) -> str:
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def _extract_objective_title(markdown: str, source_session_id: str) -> str:
     pattern = re.compile(rf"^{re.escape(REQUIRED_HEADINGS[0])}[ \t]*$", re.MULTILINE)
     match = pattern.search(markdown)
     if match is not None:
         rest = markdown[match.end() :]
         for raw_line in rest.splitlines():
-            line = raw_line.strip().lstrip("-*0123456789. ").strip()
+            line = _strip_inline_markdown(raw_line.strip().lstrip("-*0123456789. ").strip())
             if line and not line.startswith("#"):
-                return f"Resumed: {line[:72]}"
+                if len(line) > 72:
+                    line = line[:72].rsplit(" ", 1)[0].rstrip(" ,;:-") or line[:72]
+                return f"Resumed: {line}"
     return f"Resumed from {source_session_id[:12]}"
 
 

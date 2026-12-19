@@ -29,6 +29,37 @@ RUN_EVENT_TYPES: frozenset[str] = frozenset(
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
+_ONE_MILLION_MODEL_MARKERS: tuple[str, ...] = (
+    "deepseek-v4",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "deepseek-flash",
+    "gemini-3",
+    "gemini-4",
+    "gemini-2.5",
+    "gemini-helium",
+    "gemini-carbon",
+    "gemini-neon",
+    "qwen3.7-flash",
+    "qwen3.8",
+    "mimo-v2.6",
+)
+
+
+def resolve_model_context_limit(model_name: str | None, *, default: int = 128_000) -> int:
+    """Resolve the true context window for a configured LLM model name."""
+    if not model_name:
+        return default
+    lower = model_name.strip().lower()
+    if not lower:
+        return default
+    for marker in _ONE_MILLION_MODEL_MARKERS:
+        if marker in lower:
+            return 1_000_000
+    if any(tok in lower for tok in ("claude-", "gpt-5", "gpt-6", "kimi-k2")):
+        return 200_000
+    return default
+
 
 class AgentOfflineError(RuntimeError):
     """Raised when an agent runtime or container cannot be reached (maps to HTTP 503)."""

@@ -54,10 +54,11 @@ function makeUsage(
   outputTokens: number,
   cachedTokens: number,
   estimatedCostUsd: number,
+  contextLimit = 1_000_000,
 ): TokenUsage {
   return {
     context_tokens: contextTokens,
-    context_limit: 128_000,
+    context_limit: contextLimit,
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     cached_tokens: cachedTokens,
@@ -107,11 +108,11 @@ export class DemoTransport {
         name: 'Toy',
         role: 'Main VPS Ops',
         runtime_type: 'hermes',
-        context_limit: 128_000,
+        context_limit: 1_000_000,
         online: true,
         pid: 4102,
-        model: 'deepseek-v4-flash',
-        version: 'hermes-0.9.4',
+        model: 'deepseek-v4.1-flash',
+        version: '0.21.6',
         active_session_id: 'demo-toy-ops-1',
         detail: 'Demo Mode · Ready',
       },
@@ -120,11 +121,11 @@ export class DemoTransport {
         name: 'Old',
         role: 'Personal Assistant',
         runtime_type: 'hermes',
-        context_limit: 128_000,
+        context_limit: 1_000_000,
         online: true,
         pid: 4118,
-        model: 'gemini-2.5-flash',
-        version: 'hermes-0.9.4',
+        model: 'deepseek-v4.1-flash',
+        version: '0.21.6',
         active_session_id: 'demo-old-daily-1',
         detail: 'Demo Mode · Ready',
       },
@@ -133,11 +134,11 @@ export class DemoTransport {
         name: 'Coin / Moh',
         role: 'Dev & Trading',
         runtime_type: 'hermes',
-        context_limit: 128_000,
+        context_limit: 1_000_000,
         online: true,
         pid: 4144,
-        model: 'deepseek-v4-flash',
-        version: 'hermes-0.9.4',
+        model: 'deepseek-v4.1-flash',
+        version: '0.21.6',
         active_session_id: 'demo-coin-strat-1',
         detail: 'Demo Mode · Ready',
       },
@@ -146,11 +147,11 @@ export class DemoTransport {
         name: 'Candy',
         role: 'Marketing',
         runtime_type: 'hermes',
-        context_limit: 128_000,
+        context_limit: 1_000_000,
         online: true,
         pid: 4170,
-        model: 'gemini-2.5-flash',
-        version: 'hermes-0.9.4',
+        model: 'deepseek-v4.1-flash',
+        version: '0.21.6',
         active_session_id: 'demo-candy-camp-1',
         detail: 'Demo Mode · Ready',
       },
@@ -159,11 +160,11 @@ export class DemoTransport {
         name: 'Pencil',
         role: 'Pentest',
         runtime_type: 'hermes',
-        context_limit: 128_000,
+        context_limit: 1_000_000,
         online: true,
         pid: 4195,
-        model: 'deepseek-v4-flash',
-        version: 'hermes-0.9.4',
+        model: 'deepseek-v4.1-flash',
+        version: '0.21.6',
         active_session_id: 'demo-pencil-audit-1',
         detail: 'Demo Mode · Ready',
       },
@@ -175,8 +176,8 @@ export class DemoTransport {
         context_limit: 128_000,
         online: true,
         pid: 2210,
-        model: 'c99-sovereign-runtime',
-        version: 'belya-2.4.1',
+        model: 'deepseek-v4.1-flash',
+        version: 'belya-c99',
         active_session_id: 'demo-belya-main-1',
         detail: 'Demo Mode · Unix socket healthy',
       },
@@ -188,8 +189,8 @@ export class DemoTransport {
         context_limit: 128_000,
         online: true,
         pid: 2298,
-        model: 'c99-sovereign-runtime',
-        version: 'almaz-2.4.1',
+        model: 'deepseek-v4.1-flash',
+        version: 'almaz-c99',
         active_session_id: 'demo-almaz-main-1',
         detail: 'Demo Mode · Unix socket healthy',
       },
@@ -198,10 +199,10 @@ export class DemoTransport {
         name: 'Ops Copilot',
         role: 'Infrastructure & Fleet Ops',
         runtime_type: 'ops_copilot',
-        context_limit: 128_000,
+        context_limit: 1_000_000,
         online: true,
         pid: 1804,
-        model: 'gemini-2.5-flash',
+        model: 'deepseek-v4.1-flash',
         version: 'hub-1.0.0',
         active_session_id: 'demo-ops-fleet-1',
         detail: 'Demo Mode · Telemetry active',
@@ -219,7 +220,7 @@ export class DemoTransport {
           updated_at: DEMO_NOW - 120,
           message_count: 14,
           archived: false,
-          usage: makeUsage(104_960, 82_400, 22_560, 48_000, 0.084),
+          usage: makeUsage(820_000, 640_000, 180_000, 390_000, 0.142, 1_000_000),
         },
         [
           {
@@ -674,30 +675,42 @@ export class DemoTransport {
     }
     const agent = this.agents.find((a) => a.id === run.agentId);
     const agentName = agent?.name ?? run.agentId;
-    const reply = `**[Demo Mode · ${agentName}]** Processed request: _"${run.prompt || 'attachment'}"_. All local checks passed cleanly.`;
+    const contextLimit = agent?.context_limit ?? 1_000_000;
+    const isHandoffSeed = run.prompt.startsWith('Confirm readiness from handoff ');
+    const reply = isHandoffSeed
+      ? [
+          `**Handoff Readiness Confirmed (${agentName} · Demo Mode)**`,
+          `- **Active Objective:** Continue multi-agent VPS operations cleanly from the synthesized 5-section handoff brief.`,
+          `- **Verified State & Constraints:** Prior session archived non-destructively; secret redaction and 5 MiB chunked staging active.`,
+          `- **Next Action Ready:** Standing by for your confirmation before executing any mutating commands.`,
+        ].join('\n')
+      : `**[Demo Mode · ${agentName}]** Processed request: _"${run.prompt || 'attachment'}"_. All local checks passed cleanly.`;
+    const usageEventPayload = isHandoffSeed
+      ? makeUsage(1_850, 1_520, 330, 0, 0.0004, contextLimit)
+      : makeUsage(32_000, 24_000, 8_000, 12_000, 0.024, contextLimit);
 
     const events: RunEvent[] = [
       { seq: 1, event: 'run.started', data: { run_id: runId, agent_id: run.agentId } },
       {
         seq: 2,
         event: 'thinking.delta',
-        data: { delta: `Inspecting ${agentName} offline state...` },
+        data: { delta: isHandoffSeed ? `Reading 5-section handoff brief for ${agentName}...` : `Inspecting ${agentName} offline state...` },
       },
       {
         seq: 3,
         event: 'tool.started',
-        data: { tool_name: 'fleet_status_check', args: { agent_id: run.agentId } },
+        data: { tool_name: isHandoffSeed ? 'read_handoff_brief' : 'fleet_status_check', args: { agent_id: run.agentId } },
       },
       {
         seq: 4,
         event: 'tool.completed',
-        data: { tool_name: 'fleet_status_check', ok: true, duration_ms: 14 },
+        data: { tool_name: isHandoffSeed ? 'read_handoff_brief' : 'fleet_status_check', ok: true, duration_ms: 14 },
       },
       { seq: 5, event: 'text.delta', data: { delta: reply } },
       {
         seq: 6,
         event: 'usage.updated',
-        data: makeUsage(32_000, 24_000, 8_000, 12_000, 0.024) as unknown as Record<string, unknown>,
+        data: usageEventPayload as unknown as Record<string, unknown>,
       },
       { seq: 7, event: 'run.completed', data: { run_id: runId, status: 'completed' } },
     ];
@@ -791,7 +804,7 @@ export class DemoTransport {
     return {
       transcript: 'Demo voice transcript: check fleet metrics and summarize unread briefings.',
       duration_seconds: 3.2,
-      model: 'gemini-2.5-flash (demo)',
+      model: 'google/gemini-3.8-flash (demo)',
     };
   }
 

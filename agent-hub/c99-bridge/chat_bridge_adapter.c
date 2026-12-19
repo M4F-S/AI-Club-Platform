@@ -82,7 +82,8 @@ static bool bridge_list_sessions(void *ctx,
     sqlite3_stmt *stmt = NULL;
     const char *sql =
         "SELECT s.id, COALESCE(s.title, s.id), COALESCE(s.updated_at, ''), "
-        "(SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id) "
+        "(SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id), "
+        "COALESCE((SELECT SUM(LENGTH(m.content)) / 4 FROM session_messages m WHERE m.session_id = s.id), 0) "
         "FROM sessions s ORDER BY s.updated_at DESC LIMIT 50;";
 
     if (!bctx || !bctx->harness || !bctx->harness->agent || !out_list) {
@@ -103,12 +104,17 @@ static bool bridge_list_sessions(void *ctx,
         const unsigned char *title = sqlite3_column_text(stmt, 1);
         const unsigned char *updated = sqlite3_column_text(stmt, 2);
         int cnt = sqlite3_column_int(stmt, 3);
+        sqlite3_int64 est_tok = sqlite3_column_int64(stmt, 4);
         memset(&info, 0, sizeof(info));
         copy_str_trunc(info.session_id, sizeof(info.session_id), sid ? (const char *)sid : "");
         copy_str_trunc(info.title, sizeof(info.title), title ? (const char *)title : "");
         copy_str_trunc(info.updated_at, sizeof(info.updated_at), updated ? (const char *)updated : "");
         info.msg_count = cnt > 0 ? (size_t)cnt : 0u;
-        info.total_tokens = 0u;
+        if (bctx->active_session_id[0] && strcmp(info.session_id, bctx->active_session_id) == 0) {
+            info.total_tokens = (uint64_t)belya_agent_total_tokens(agent);
+        } else {
+            info.total_tokens = est_tok > 0 ? (uint64_t)est_tok : 0u;
+        }
         if (!chat_session_list_push(out_list, &info)) {
             sqlite3_finalize(stmt);
             copy_str_trunc(err_buf, err_cap, "out of memory");
