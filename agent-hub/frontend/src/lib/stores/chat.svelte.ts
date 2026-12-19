@@ -224,6 +224,7 @@ export class ChatStore {
   handoffHistory = $state<HandoffRecord[]>([]);
   loadingAgents = $state<boolean>(false);
   loadingSession = $state<boolean>(false);
+  syncingSession = $state<boolean>(false);
   creatingHandoff = $state<boolean>(false);
   includeArchivedSessions = $state<boolean>(false);
   error = $state<string | null>(null);
@@ -328,10 +329,12 @@ export class ChatStore {
       this.sessions = sessions;
 
       const agent = this.agents.find((a) => a.id === agentId);
+      const telegramActive = sessions.find((s) => s.is_telegram_active);
       const preferredId =
-        agent?.active_session_id && sessions.some((s) => s.id === agent.active_session_id)
+        telegramActive?.id ??
+        (agent?.active_session_id && sessions.some((s) => s.id === agent.active_session_id)
           ? agent.active_session_id
-          : sessions[0]?.id;
+          : sessions[0]?.id);
 
       if (preferredId) {
         await this.loadSessionDetail(agentId, preferredId, seq);
@@ -1183,6 +1186,46 @@ export class ChatStore {
       this.creatingHandoff = false;
       if (this.handoffAbortController === controller) {
         this.handoffAbortController = null;
+      }
+    }
+  }
+
+  async syncActiveSession(silent = false): Promise<void> {
+    if (!this.activeAgentId || !this.activeSession) return;
+    if (this.isStreaming || this.loadingSession || this.creatingHandoff) return;
+    if (this.syncingSession) return;
+
+    const agentId = this.activeAgentId;
+    const sessionId = this.activeSession.id;
+    const seq = this.selectionSeq;
+
+    if (!silent) {
+      this.syncingSession = true;
+    }
+    try {
+      const detail = await this.client.getSessionDetail(agentId, sessionId);
+      if (seq !== this.selectionSeq || this.activeAgentId !== agentId || this.activeSession?.id !== sessionId) {
+        return;
+      }
+      const nextMessages = this.transcriptToMessages(detail.transcript);
+      const prevLast = this.messages[this.messages.length - 1];
+      const nextLast = nextMessages[nextMessages.length - 1];
+      const transcriptChanged =
+        nextMessages.length !== this.messages.length ||
+        (nextLast && (!prevLast || prevLast.content !== nextLast.content || prevLast.role !== nextLast.role));
+      if (transcriptChanged) {
+        this.messages = nextMessages;
+      }
+      this.tokenUsage = buildTokenUsageView(detail.usage, this.getContextLimit());
+      if (detail.session) {
+        this.activeSession = detail.session;
+        this.sessions = this.sessions.map((s) => (s.id === sessionId ? detail.session! : s));
+      }
+    } catch {
+      // Silent background sync must not disrupt active workspace
+    } finally {
+      if (!silent) {
+        this.syncingSession = false;
       }
     }
   }

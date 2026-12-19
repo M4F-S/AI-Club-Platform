@@ -220,6 +220,8 @@ export class DemoTransport {
           updated_at: DEMO_NOW - 120,
           message_count: 14,
           archived: false,
+          source: 'telegram',
+          is_telegram_active: true,
           usage: makeUsage(820_000, 640_000, 180_000, 390_000, 0.142, 1_000_000),
         },
         [

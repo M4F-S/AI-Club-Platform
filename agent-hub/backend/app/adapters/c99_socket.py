@@ -448,7 +448,15 @@ class C99SocketAdapter(AgentAdapter):
                 )
 
         sessions = [s for s in merged.values() if include_archived or not s.archived]
-        sessions.sort(key=lambda s: s.updated_at, reverse=True)
+        for s in sessions:
+            if s.id == "telegram_active":
+                s.source = "telegram"
+                s.is_telegram_active = True
+            elif s.id.startswith("web_"):
+                s.source = "web"
+            elif s.id.startswith("auto_"):
+                s.source = "auto"
+        sessions.sort(key=lambda s: (not s.is_telegram_active, -s.updated_at))
         return sessions
 
     async def create_session(

@@ -132,7 +132,14 @@
             {session.title || session.id}
           </span>
           <span class="session-sub">
-            <span>{session.message_count} turns</span>
+            <span style="display: inline-flex; align-items: center; gap: 5px;">
+              {#if session.is_telegram_active}
+                <span class="telegram-chip" title="Shared live with Telegram">TG Live</span>
+              {:else if session.source === 'telegram'}
+                <span class="source-chip">TG</span>
+              {/if}
+              <span>{session.message_count} turns</span>
+            </span>
             <span style="display: inline-flex; align-items: center; gap: 5px;">
               {#if session.archived}
                 <span class="archived-tag">archived</span>

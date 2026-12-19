@@ -211,6 +211,8 @@ class SessionSummary:
     message_count: int = 0
     usage: TokenUsage = field(default_factory=TokenUsage)
     archived: bool = False
+    source: str = ""
+    is_telegram_active: bool = False
 
 
 @dataclass

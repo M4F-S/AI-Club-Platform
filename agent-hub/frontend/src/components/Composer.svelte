@@ -495,7 +495,7 @@
         placeholder={
           processingVoice
             ? 'Processing voice audio…'
-            : 'Message agent… (Enter to send, Shift+Enter for newline)'
+            : 'Message agent…'
         }
         bind:value={prompt}
         oninput={resizeTextarea}
@@ -544,7 +544,7 @@
     </div>
 
     <div class="composer-meta-row">
-      <span>Drag &amp; drop multimodal files (5 MiB resumable chunks)</span>
+      <span class="composer-hint">Enter to send · Shift+Enter newline · Drop files (5 MiB chunks)</span>
       <div class="voice-mode-toggle" role="radiogroup" aria-label="Default mic mode">
         <button
           type="button"

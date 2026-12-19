@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { PanelLeft, X } from 'lucide-svelte';
+  import { PanelLeft, RefreshCw, X } from 'lucide-svelte';
   import type { ChatStore } from '../lib/stores/chat.svelte';
   import Composer from './Composer.svelte';
   import HandoffDrawer from './HandoffDrawer.svelte';
@@ -37,6 +37,18 @@
       document.documentElement.style.setProperty('--kb-offset', '0px');
     };
   });
+
+  // Live 10-second background sync when viewing a Telegram-shared session so messages sent
+  // from Telegram appear automatically without refreshing the page.
+  $effect(() => {
+    const isTg = Boolean(chat.activeSession?.is_telegram_active);
+    const sid = chat.activeSession?.id;
+    if (!isTg || !sid) return;
+    const timer = setInterval(() => {
+      void chat.syncActiveSession(true);
+    }, 10_000);
+    return () => clearInterval(timer);
+  });
 </script>
 
 <section class="chat-pane" aria-label="Agent chat workspace">
@@ -67,6 +79,22 @@
               <span class={`runtime-badge ${chat.activeAgent.runtime_type}`}>
                 {chat.activeAgent.model}
               </span>
+            {/if}
+            {#if chat.activeSession?.is_telegram_active}
+              <span class="telegram-sync-badge" title="Shared conversation log with Telegram — switches seamlessly">
+                <span class="telegram-pulse-dot" aria-hidden="true"></span>
+                <span>Telegram Synced</span>
+              </span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm sync-btn"
+                onclick={() => chat.syncActiveSession(false)}
+                disabled={chat.syncingSession || chat.isStreaming}
+                title="Pull latest Telegram messages now"
+                aria-label="Sync Telegram messages"
+              >
+                <RefreshCw size={12} class={chat.syncingSession ? 'spin-icon' : ''} />
+              </button>
             {/if}
           </div>
           <div class="chat-session-label">

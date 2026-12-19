@@ -82,6 +82,8 @@ def _serialize_session(session: SessionSummary) -> dict[str, Any]:
         "updated_at": session.updated_at,
         "message_count": session.message_count,
         "archived": session.archived,
+        "source": session.source,
+        "is_telegram_active": session.is_telegram_active,
         "usage": _serialize_usage(session.usage),
     }
 

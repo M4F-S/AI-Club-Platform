@@ -125,6 +125,8 @@ export interface SessionSummary {
   updated_at: number;
   message_count: number;
   archived: boolean;
+  source?: string;
+  is_telegram_active?: boolean;
   usage: TokenUsage;
 }
 

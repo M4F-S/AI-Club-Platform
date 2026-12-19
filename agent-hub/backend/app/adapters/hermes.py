@@ -762,6 +762,52 @@ class HermesAdapter(AgentAdapter):
     def _open_state_db(self) -> aiosqlite.Connection:
         return aiosqlite.connect(self._state_db_uri(), uri=True, timeout=5.0)
 
+    async def _read_active_telegram_session_id(self) -> str:
+        """Read the active Telegram DM session_id from Hermes `gateway_routing` (read-only)."""
+        db_path = self._state_db_path()
+        if not db_path.is_file():
+            return ""
+        try:
+            async with self._open_state_db() as conn:
+                tbl = await (
+                    await conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_routing'"
+                    )
+                ).fetchone()
+                if tbl is None:
+                    return ""
+                row = await (
+                    await conn.execute(
+                        """
+                        SELECT entry_json
+                        FROM gateway_routing
+                        WHERE session_key LIKE '%:telegram:dm:%'
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """
+                    )
+                ).fetchone()
+                if row is None:
+                    row = await (
+                        await conn.execute(
+                            """
+                            SELECT entry_json
+                            FROM gateway_routing
+                            WHERE session_key LIKE '%telegram%'
+                            ORDER BY updated_at DESC
+                            LIMIT 1
+                            """
+                        )
+                    ).fetchone()
+                if row is None or not row[0]:
+                    return ""
+                parsed = json.loads(str(row[0]))
+                if isinstance(parsed, dict):
+                    return str(parsed.get("session_id") or "").strip()
+        except (aiosqlite.Error, OSError, ValueError):
+            return ""
+        return ""
+
     async def _read_session_rows_from_db(
         self, session_id: str | None = None
     ) -> dict[str, tuple[dict[str, Any], int]]:
@@ -771,13 +817,16 @@ class HermesAdapter(AgentAdapter):
 
         async with self._open_state_db() as conn:
             conn.row_factory = aiosqlite.Row
+            col_rows = await (await conn.execute("PRAGMA table_info(sessions)")).fetchall()
+            cols = {str(r["name"]) for r in col_rows}
+            source_col = "source" if "source" in cols else "'' AS source"
             if session_id is not None:
                 sess_cursor = await conn.execute(
-                    """
+                    f"""
                     SELECT id, title, model, parent_session_id, started_at, last_activity_at,
                            message_count, tool_call_count, input_tokens, output_tokens,
                            cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                           estimated_cost_usd, actual_cost_usd, archived
+                           estimated_cost_usd, actual_cost_usd, archived, {source_col}
                     FROM sessions
                     WHERE id = ?
                     """,
@@ -785,7 +834,12 @@ class HermesAdapter(AgentAdapter):
                 )
                 msg_cursor = await conn.execute(
                     """
-                    SELECT session_id, COALESCE(SUM(token_count), 0) AS active_tokens
+                    SELECT session_id,
+                           COALESCE(SUM(
+                               CASE WHEN COALESCE(token_count, 0) > 0 THEN token_count
+                                    ELSE (LENGTH(COALESCE(content, '')) + LENGTH(COALESCE(tool_calls, '')) + 3) / 4
+                               END
+                           ), 0) AS active_tokens
                     FROM messages
                     WHERE session_id = ? AND active = 1
                     GROUP BY session_id
@@ -794,17 +848,22 @@ class HermesAdapter(AgentAdapter):
                 )
             else:
                 sess_cursor = await conn.execute(
-                    """
+                    f"""
                     SELECT id, title, model, parent_session_id, started_at, last_activity_at,
                            message_count, tool_call_count, input_tokens, output_tokens,
                            cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                           estimated_cost_usd, actual_cost_usd, archived
+                           estimated_cost_usd, actual_cost_usd, archived, {source_col}
                     FROM sessions
                     """
                 )
                 msg_cursor = await conn.execute(
                     """
-                    SELECT session_id, COALESCE(SUM(token_count), 0) AS active_tokens
+                    SELECT session_id,
+                           COALESCE(SUM(
+                               CASE WHEN COALESCE(token_count, 0) > 0 THEN token_count
+                                    ELSE (LENGTH(COALESCE(content, '')) + LENGTH(COALESCE(tool_calls, '')) + 3) / 4
+                               END
+                           ), 0) AS active_tokens
                     FROM messages
                     WHERE active = 1
                     GROUP BY session_id
@@ -862,6 +921,9 @@ class HermesAdapter(AgentAdapter):
                 )
                 if resolved_limit > self.spec.context_limit:
                     self.spec.context_limit = resolved_limit
+            active_sid = str(payload.get("active_session_id") or "").strip()
+            if not active_sid:
+                active_sid = await self._read_active_telegram_session_id()
             return AgentStatus(
                 agent_id=self.spec.id,
                 online=True,
@@ -869,7 +931,7 @@ class HermesAdapter(AgentAdapter):
                 pid=pid,
                 model=model,
                 version=str(payload.get("version") or ""),
-                active_session_id=str(payload.get("active_session_id") or ""),
+                active_session_id=active_sid,
                 detail=str(payload.get("status") or "ok"),
             )
         except (AgentOfflineError, AgentUpstreamError, httpx.HTTPError) as exc:
@@ -897,6 +959,8 @@ class HermesAdapter(AgentAdapter):
             raw_items = []
 
         db_rows = await self._read_session_rows_from_db()
+        active_tg_sid = await self._read_active_telegram_session_id()
+        hidden_noise_sources = {"cron", "subagent", "oneshot"}
         sessions: list[SessionSummary] = []
         seen_ids: set[str] = set()
         for item in raw_items:
@@ -909,6 +973,10 @@ class HermesAdapter(AgentAdapter):
             db_entry = db_rows.get(sid)
             db_row = db_entry[0] if db_entry else {}
             active_msg_tokens = db_entry[1] if db_entry else 0
+            source = str(item.get("source") or db_row.get("source") or "").strip().lower()
+            is_tg_active = bool(active_tg_sid and sid == active_tg_sid)
+            if not is_tg_active and source in hidden_noise_sources:
+                continue
 
             archived = bool(
                 item.get("archived") if "archived" in item else db_row.get("archived", False)
@@ -944,6 +1012,33 @@ class HermesAdapter(AgentAdapter):
                     message_count=int(msg_count or 0),
                     usage=usage,
                     archived=archived,
+                    source="web" if source == "api_server" else source,
+                    is_telegram_active=is_tg_active,
+                )
+            )
+
+        # Ensure the active Telegram DM session is always present even if outside GET /api/sessions limit.
+        if active_tg_sid and active_tg_sid not in seen_ids and active_tg_sid in db_rows:
+            db_row, active_msg_tokens = db_rows[active_tg_sid]
+            seen_ids.add(active_tg_sid)
+            sessions.append(
+                SessionSummary(
+                    id=active_tg_sid,
+                    agent_id=self.spec.id,
+                    title=str(db_row.get("title") or "Telegram DM"),
+                    parent_session_id=(
+                        str(db_row["parent_session_id"])
+                        if db_row.get("parent_session_id")
+                        else None
+                    ),
+                    updated_at=_coerce_timestamp(
+                        db_row.get("last_activity_at") or db_row.get("started_at")
+                    ),
+                    message_count=int(db_row.get("message_count") or 0),
+                    usage=self._row_to_token_usage(db_row, active_msg_tokens),
+                    archived=False,
+                    source="telegram",
+                    is_telegram_active=True,
                 )
             )
 
@@ -953,6 +1048,9 @@ class HermesAdapter(AgentAdapter):
                 if sid in seen_ids:
                     continue
                 if not bool(db_row.get("archived", False)):
+                    continue
+                source = str(db_row.get("source") or "").strip().lower()
+                if source in hidden_noise_sources:
                     continue
                 sessions.append(
                     SessionSummary(
@@ -970,10 +1068,12 @@ class HermesAdapter(AgentAdapter):
                         message_count=int(db_row.get("message_count") or 0),
                         usage=self._row_to_token_usage(db_row, active_msg_tokens),
                         archived=True,
+                        source="web" if source == "api_server" else source,
+                        is_telegram_active=False,
                     )
                 )
 
-        sessions.sort(key=lambda s: s.updated_at, reverse=True)
+        sessions.sort(key=lambda s: (not s.is_telegram_active, -s.updated_at))
         return sessions
 
     async def create_session(
