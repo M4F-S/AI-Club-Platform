@@ -253,6 +253,7 @@ async def test_smoke_verify_script_against_live_ephemeral_server(
     from app.seed_admin import seed_admin_user
     from app.services.cron_collector import CronCollector
     from app.services.inbox_push import InboxPushService
+    from app.services.media import MediaService
     from app.services.vps_metrics import VpsMetricsService
 
     db_path = tmp_path / "hub.db"
@@ -279,6 +280,15 @@ async def test_smoke_verify_script_against_live_ephemeral_server(
     async def _empty_cmd(*_args: object, **_kwargs: object) -> dict[str, object]:
         return {"returncode": 1, "stdout": "", "stderr": ""}
 
+    async def _fake_ffmpeg(argv: list[str]) -> tuple[int, bytes, bytes]:
+        out_path = Path(argv[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00FAKE_MP3_BYTES")
+        return 0, b"", b""
+
+    async def _fake_ffprobe(_argv: list[str]) -> tuple[int, bytes, bytes]:
+        return 0, b"0.25\n", b""
+
     vps_metrics = VpsMetricsService(
         db,
         cfg,
@@ -299,10 +309,224 @@ async def test_smoke_verify_script_against_live_ephemeral_server(
     )
     cron_collector.bind_registry(registry)
     inbox_push.bind_registry(registry)
+    media_service = MediaService(
+        db,
+        registry,
+        cfg,
+        ffmpeg_runner=_fake_ffmpeg,
+        ffprobe_runner=_fake_ffprobe,
+    )
 
     app = create_app(
         cfg,
         agent_registry=registry,
+        media_service=media_service,
+        vps_metrics_service=vps_metrics,
+        cron_collector=cron_collector,
+        inbox_push_service=inbox_push,
+    )
+    sockets = create_bind_sockets(cfg.bind_hosts, cfg.bind_port)
+    port = sockets[0].getsockname()[1]
+    config = build_uvicorn_config(app, cfg, log_level="warning")
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    serve_task = asyncio.create_task(server.serve(sockets=sockets))
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+
+        env = {
+            **os.environ,
+            "AGENT_HUB_USERNAME": "admin",
+            "AGENT_HUB_PASSWORD": "SmokeTestPassword123!",
+            "AGENT_HUB_TOTP_SECRET": totp_secret,
+        }
+        # 1. Local mode without OPENROUTER_API_KEY: PNG inline preview passes, STT 503 tolerated as SKIP
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                str(smoke_script),
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--agent",
+                "ops",
+                "--skip-handoff",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "[PASS] health_and_csp:" in proc.stdout
+        assert "[PASS] auth_2fa_login:" in proc.stdout
+        assert "[PASS] agents_roster: 8/8 registered" in proc.stdout
+        assert "[PASS] ops_metrics:" in proc.stdout
+        assert "[PASS] crons_4_layers:" in proc.stdout
+        assert "[PASS] chunked_upload_preview:" in proc.stdout
+        assert "inline image/png" in proc.stdout
+        assert "[SKIP] voice_stt:" in proc.stdout
+
+        # 2. --skip-stt flag explicitly skips /api/voice/transcribe
+        proc_skip = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                str(smoke_script),
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--agent",
+                "ops",
+                "--skip-handoff",
+                "--skip-stt",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_skip.returncode == 0, f"stdout:\n{proc_skip.stdout}\nstderr:\n{proc_skip.stderr}"
+        assert "[SKIP] voice_stt: Skipped via --skip-stt" in proc_skip.stdout
+
+        # 3. --require-rss MUST fail when agent-hub.service memory_bytes is absent/0
+        proc_rss_fail = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                str(smoke_script),
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--agent",
+                "ops",
+                "--skip-handoff",
+                "--skip-stt",
+                "--require-rss",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_rss_fail.returncode == 1
+        assert "memory_bytes" in proc_rss_fail.stderr or "agent-hub.service" in proc_rss_fail.stderr
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5.0)
+        close_sockets(sockets)
+
+
+async def test_smoke_verify_stt_and_strict_rss_pass_when_configured(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from app.adapters.registry import build_agent_registry
+    from app.db import Database
+    from app.seed_admin import seed_admin_user
+    from app.services.cron_collector import CronCollector
+    from app.services.inbox_push import InboxPushService
+    from app.services.media import MediaService
+    from app.services.vps_metrics import VpsMetricsService
+
+    db_path = tmp_path / "hub.db"
+    upload_dir = tmp_path / "uploads"
+    repo_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    smoke_script = Path(__file__).resolve().parents[2] / "deploy" / "smoke_verify.py"
+
+    db = Database(db_path)
+    _, totp_secret, _ = await seed_admin_user(
+        db,
+        username="admin",
+        password="SmokeTestPassword123!",
+    )
+
+    cfg = Settings(
+        db_path=db_path,
+        upload_dir=upload_dir,
+        static_dir=repo_dist,
+        openrouter_api_key="or-test-key",
+        bind_hosts=("127.0.0.1",),
+        bind_port=0,
+        secure_cookies=False,
+    )
+
+    async def _systemctl_with_rss(argv: list[str], *_args: object, **_kwargs: object) -> dict[str, object]:
+        if argv and argv[0] == "systemctl" and "show" in argv:
+            units = [a for a in argv[2:] if not a.startswith("--")]
+            blocks = []
+            for unit in units:
+                mem = 42 * 1024 * 1024 if unit == "agent-hub.service" else 16 * 1024 * 1024
+                blocks.append(
+                    f"Id={unit}\n"
+                    "ActiveState=active\n"
+                    "SubState=running\n"
+                    f"MemoryCurrent={mem}\n"
+                    "MainPID=1234"
+                )
+            return {
+                "returncode": 0,
+                "stdout": "\n\n".join(blocks) + "\n",
+                "stderr": "",
+            }
+        return {"returncode": 1, "stdout": "", "stderr": ""}
+
+    async def _fake_ffmpeg(argv: list[str]) -> tuple[int, bytes, bytes]:
+        out_path = Path(argv[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00FAKE_MP3_BYTES")
+        return 0, b"", b""
+
+    async def _fake_ffprobe(_argv: list[str]) -> tuple[int, bytes, bytes]:
+        return 0, b"0.25\n", b""
+
+    def _or_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "silence verified"}}]},
+        )
+
+    or_client = httpx.AsyncClient(transport=httpx.MockTransport(_or_handler))
+
+    vps_metrics = VpsMetricsService(
+        db,
+        cfg,
+        docker_inspector=lambda: [],
+        command_runner=_systemctl_with_rss,
+    )
+    cron_collector = CronCollector(settings=cfg, command_runner=_systemctl_with_rss)
+    inbox_push = InboxPushService(db, cfg)
+    registry = build_agent_registry(
+        db,
+        cfg,
+        metrics_provider=vps_metrics,
+        cron_provider=cron_collector,
+        inbox_provider=inbox_push,
+        pid_resolver=lambda _name: 0,
+        socket_dir=tmp_path / "socks",
+        host_homes={"ops": tmp_path / "ops-home"},
+    )
+    cron_collector.bind_registry(registry)
+    inbox_push.bind_registry(registry)
+    media_service = MediaService(
+        db,
+        registry,
+        cfg,
+        http_client=or_client,
+        ffmpeg_runner=_fake_ffmpeg,
+        ffprobe_runner=_fake_ffprobe,
+    )
+
+    app = create_app(
+        cfg,
+        agent_registry=registry,
+        media_service=media_service,
         vps_metrics_service=vps_metrics,
         cron_collector=cron_collector,
         inbox_push_service=inbox_push,
@@ -337,6 +561,7 @@ async def test_smoke_verify_script_against_live_ephemeral_server(
                 "--agent",
                 "ops",
                 "--skip-handoff",
+                "--require-rss",
             ],
             env=env,
             capture_output=True,
@@ -344,16 +569,63 @@ async def test_smoke_verify_script_against_live_ephemeral_server(
             timeout=30,
         )
         assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-        assert "[PASS] health_and_csp:" in proc.stdout
-        assert "[PASS] auth_2fa_login:" in proc.stdout
-        assert "[PASS] agents_roster: 8/8 registered" in proc.stdout
         assert "[PASS] ops_metrics:" in proc.stdout
-        assert "[PASS] crons_4_layers:" in proc.stdout
+        assert "agent-hub.service RSS=42.0 MiB" in proc.stdout
         assert "[PASS] chunked_upload_preview:" in proc.stdout
+        assert "[PASS] voice_stt:" in proc.stdout
+        assert "transcript_len=16" in proc.stdout
     finally:
         server.should_exit = True
         await asyncio.wait_for(serve_task, timeout=5.0)
         close_sockets(sockets)
+        await or_client.aclose()
+
+
+def test_extract_client_ip_supports_cidr_and_caddy_container_ip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from starlette.requests import Request
+
+    from app.auth import extract_client_ip
+
+    monkeypatch.delenv("AGENT_HUB_TRUSTED_PROXIES", raising=False)
+    default_cfg = Settings.from_env()
+    assert "172.16.2.0/24" in default_cfg.trusted_proxy_ips
+
+    def _make_req(peer_ip: str, headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/auth/login",
+                "headers": headers,
+                "client": (peer_ip, 44321),
+            }
+        )
+
+    # Default CIDR trusts sophia-caddy container IP (e.g. 172.16.2.4)
+    from_caddy = _make_req("172.16.2.4", [(b"x-real-ip", b"198.51.100.42")])
+    assert extract_client_ip(from_caddy, default_cfg) == "198.51.100.42"
+
+    from_caddy_xff = _make_req(
+        "172.16.2.4",
+        [(b"x-forwarded-for", b"203.0.113.9, 172.16.2.4")],
+    )
+    assert extract_client_ip(from_caddy_xff, default_cfg) == "203.0.113.9"
+
+    # Untrusted peer cannot spoof X-Real-IP
+    untrusted = _make_req("203.0.113.50", [(b"x-real-ip", b"127.0.0.1")])
+    assert extract_client_ip(untrusted, default_cfg) == "203.0.113.50"
+
+    # Exact container IP allowlist trusts only that specific container IP
+    pinned_cfg = Settings(
+        db_path=tmp_path / "hub.db",
+        upload_dir=tmp_path / "uploads",
+        trusted_proxy_ips=("127.0.0.1", "::1", "172.16.2.4"),
+    )
+    assert extract_client_ip(from_caddy, pinned_cfg) == "198.51.100.42"
+    other_container = _make_req("172.16.2.99", [(b"x-real-ip", b"198.51.100.42")])
+    assert extract_client_ip(other_container, pinned_cfg) == "172.16.2.99"
 
 
 def test_cutover_script_rewrite_and_rollback_isolated(tmp_path: Path) -> None:
@@ -439,6 +711,23 @@ def test_cutover_script_rewrite_and_rollback_isolated(tmp_path: Path) -> None:
     assert "hermes-ops-srv" not in updated_watchdog
     assert "systemctl is-active --quiet agent-hub.service" in updated_watchdog
 
+    # Execute/source rewritten watchdog in bash and verify array elements are separate (not concatenated)
+    arr_check = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1" >/dev/null; printf "%s\\n" "${HERMES_CONTAINERS[@]}"',
+            "_",
+            str(watchdog),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert arr_check.returncode == 0, arr_check.stderr
+    assert arr_check.stdout.splitlines() == ["hermes-toy", "hermes-old"]
+
     updated_sentinel = json.loads(sentinel.read_text(encoding="utf-8"))
     assert updated_sentinel["monitors"] == ["hermes-toy", "agent-hub.service"]
 
@@ -458,4 +747,268 @@ def test_cutover_script_rewrite_and_rollback_isolated(tmp_path: Path) -> None:
     assert caddyfile.read_text(encoding="utf-8") == original_caddy
     assert watchdog.read_text(encoding="utf-8") == original_watchdog
     assert sentinel.read_text(encoding="utf-8") == original_sentinel
+
+
+def test_cutover_watchdog_string_format_and_key_aware_sentinel(tmp_path: Path) -> None:
+    import json
+    import os
+    import subprocess
+
+    cutover_script = Path(__file__).resolve().parents[2] / "deploy" / "cutover.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+
+    (fake_bin / "curl").write_text('#!/usr/bin/env bash\nprintf \'{"status":"ok"}\'\n', encoding="utf-8")
+    (fake_bin / "docker").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (fake_bin / "systemctl").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    for tool in ("curl", "docker", "systemctl"):
+        (fake_bin / tool).chmod(0o755)
+
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("ops.42berlinaiclub.de {\n    reverse_proxy hermes-ops-srv:8080\n}\n", encoding="utf-8")
+
+    # Space-separated string format in hermes-watchdog.sh
+    watchdog = tmp_path / "hermes-watchdog.sh"
+    watchdog.write_text(
+        '#!/usr/bin/env bash\nHERMES_CONTAINERS="hermes-toy hermes-old hermes-ops-srv"\n',
+        encoding="utf-8",
+    )
+    watchdog.chmod(0o755)
+
+    # Key-aware Sentinel config with containers (no sibling systemd list) + nested dict with services + monitor objects
+    sentinel = tmp_path / "config.json"
+    sentinel.write_text(
+        json.dumps(
+            {
+                "containers": ["hermes-toy", "hermes-old", "hermes-ops-srv"],
+                "fleet": {
+                    "docker_containers": ["hermes-coin", "hermes-ops-srv"],
+                    "services": ["belya.service", "nexus-bot.service"],
+                },
+                "monitors": [
+                    {"name": "nexus", "type": "docker", "container": "hermes-ops-srv"},
+                    {"name": "nexus-bot", "type": "systemd", "unit": "nexus-bot.service"},
+                    {"name": "toy", "type": "docker", "container": "hermes-toy"},
+                ],
+                "named_monitors": {
+                    "nexus": {"type": "docker", "container": "hermes-ops-srv"},
+                    "belya": {"type": "systemd", "unit": "belya.service"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "CADDYFILE": str(caddyfile),
+        "WATCHDOG_SCRIPT": str(watchdog),
+        "SENTINEL_CONFIG": str(sentinel),
+        "HERMES_OPS_SRC": str(tmp_path / "missing-src"),
+        "BACKUP_ROOT": str(tmp_path / "backups"),
+    }
+
+    proc = subprocess.run(
+        ["bash", str(cutover_script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    # Source space-separated watchdog in bash and verify exact separate elements and no trailing space
+    str_check = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1" >/dev/null; printf "RAW=<%s>\\n" "$HERMES_CONTAINERS"; read -r -a arr <<< "$HERMES_CONTAINERS"; printf "%s\\n" "${arr[@]}"',
+            "_",
+            str(watchdog),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert str_check.returncode == 0, str_check.stderr
+    assert str_check.stdout.splitlines() == [
+        "RAW=<hermes-toy hermes-old>",
+        "hermes-toy",
+        "hermes-old",
+    ]
+
+    updated = json.loads(sentinel.read_text(encoding="utf-8"))
+    # Container list must have hermes-ops-srv removed (NOT replaced with agent-hub.service)
+    assert updated["containers"] == ["hermes-toy", "hermes-old"]
+    # Sibling systemd_units created when absent alongside containers
+    assert updated["systemd_units"] == ["agent-hub.service"]
+    # Nested docker_containers / services updated key-aware
+    assert updated["fleet"]["docker_containers"] == ["hermes-coin"]
+    assert updated["fleet"]["services"] == ["belya.service", "agent-hub.service"]
+    # Nexus monitor objects updated cleanly and deduplicated
+    assert updated["monitors"] == [
+        {"name": "agent-hub", "type": "systemd", "unit": "agent-hub.service"},
+        {"name": "toy", "type": "docker", "container": "hermes-toy"},
+    ]
+    assert "nexus" not in updated["named_monitors"]
+    assert updated["named_monitors"]["agent-hub"] == {
+        "type": "systemd",
+        "unit": "agent-hub.service",
+    }
+    assert updated["named_monitors"]["belya"] == {
+        "type": "systemd",
+        "unit": "belya.service",
+    }
+
+
+def test_cutover_aborts_before_reload_when_caddy_validate_fails(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    cutover_script = Path(__file__).resolve().parents[2] / "deploy" / "cutover.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    docker_log = tmp_path / "docker.log"
+
+    (fake_bin / "curl").write_text('#!/usr/bin/env bash\nprintf \'{"status":"ok"}\'\n', encoding="utf-8")
+    (fake_bin / "docker").write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{docker_log}"\n'
+        'if [[ "$*" == *"caddy validate"* ]]; then echo "syntax error" >&2; exit 1; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "systemctl").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    for tool in ("curl", "docker", "systemctl"):
+        (fake_bin / tool).chmod(0o755)
+
+    caddyfile = tmp_path / "Caddyfile"
+    original_caddy = "ops.42berlinaiclub.de {\n    reverse_proxy hermes-ops-srv:8080\n}\n"
+    caddyfile.write_text(original_caddy, encoding="utf-8")
+
+    watchdog = tmp_path / "hermes-watchdog.sh"
+    original_watchdog = '#!/usr/bin/env bash\nHERMES_CONTAINERS=("hermes-toy" "hermes-ops-srv")\n'
+    watchdog.write_text(original_watchdog, encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "CADDYFILE": str(caddyfile),
+        "WATCHDOG_SCRIPT": str(watchdog),
+        "SENTINEL_CONFIG": str(tmp_path / "missing-sentinel.json"),
+        "HERMES_OPS_SRC": str(tmp_path / "missing-src"),
+        "BACKUP_ROOT": str(tmp_path / "backups"),
+    }
+
+    proc = subprocess.run(
+        ["bash", str(cutover_script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    invocations = docker_log.read_text(encoding="utf-8")
+    assert "caddy validate" in invocations
+    assert "caddy reload" not in invocations
+    assert caddyfile.read_text(encoding="utf-8") == original_caddy
+    assert watchdog.read_text(encoding="utf-8") == original_watchdog
+
+
+def test_install_c99_bridge_clean_build_and_rejects_asan_binary(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    install_script = Path(__file__).resolve().parents[2] / "deploy" / "install_c99_bridge.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    call_log = tmp_path / "calls.log"
+
+    # Mock chattr, lsattr, systemctl, and ldd/nm/strings behavior via controlled binaries
+    (fake_bin / "chattr").write_text(
+        f'#!/usr/bin/env bash\nprintf "chattr %s\\n" "$*" >> "{call_log}"\nexit 0\n',
+        encoding="utf-8",
+    )
+    (fake_bin / "lsattr").write_text(
+        '#!/usr/bin/env bash\nprintf -- "----i---------e------- %s\\n" "$1"\n',
+        encoding="utf-8",
+    )
+    (fake_bin / "systemctl").write_text(
+        f'#!/usr/bin/env bash\nprintf "systemctl %s\\n" "$*" >> "{call_log}"\nexit 0\n',
+        encoding="utf-8",
+    )
+    for tool in ("chattr", "lsattr", "systemctl"):
+        (fake_bin / tool).chmod(0o755)
+
+    bridge_src = tmp_path / "bridge"
+    bridge_src.mkdir()
+    (bridge_src / "chat_socket.h").write_text("/* header */\n", encoding="utf-8")
+    (bridge_src / "chat_socket.c").write_text("/* source */\n", encoding="utf-8")
+
+    def _make_daemon_tree(name: str, emit_asan: bool) -> Path:
+        tree = tmp_path / f"{name}_src_{'asan' if emit_asan else 'clean'}"
+        tree.mkdir()
+        (tree / "telegram_adapter.c").write_text("/* chat_socket_poll_once(); */\n", encoding="utf-8")
+        payload = "ASAN_LEAK __asan_init AddressSanitizer" if emit_asan else "CLEAN_PROD_BINARY"
+        (tree / "Makefile").write_text(
+            f"SRCS = telegram_adapter.c chat_socket.c\n"
+            f".PHONY: all test test_asan clean\n"
+            f"all:\n"
+            f"\t@printf 'make:{name}:all\\n' >> '{call_log}'\n"
+            f"\t@printf '#!/usr/bin/env bash\\n# {payload}\\n' > '{name}'\n"
+            f"\t@chmod +x '{name}'\n"
+            f"test:\n"
+            f"\t@printf 'make:{name}:test\\n' >> '{call_log}'\n"
+            f"test_asan:\n"
+            f"\t@printf 'make:{name}:test_asan\\n' >> '{call_log}'\n"
+            f"\t@printf '#!/usr/bin/env bash\\n# __asan_init\\n' > '{name}'\n"
+            f"\t@chmod +x '{name}'\n"
+            f"clean:\n"
+            f"\t@printf 'make:{name}:clean\\n' >> '{call_log}'\n"
+            f"\t@rm -f '{name}'\n",
+            encoding="utf-8",
+        )
+        return tree
+
+    # Case 1: Production binary polluted with ASan symbol -> MUST abort BEFORE chattr -i
+    belya_asan = _make_daemon_tree("belya", emit_asan=True)
+    almaz_clean = _make_daemon_tree("almaz", emit_asan=False)
+    belya_target = tmp_path / "opt_belya" / "belya"
+    almaz_target = tmp_path / "opt_almaz" / "almaz"
+    belya_target.parent.mkdir()
+    almaz_target.parent.mkdir()
+    belya_target.write_text("old belya\n", encoding="utf-8")
+    almaz_target.write_text("old almaz\n", encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "BRIDGE_SRC_DIR": str(bridge_src),
+        "BELYA_SRC_DIR": str(belya_asan),
+        "ALMAZ_SRC_DIR": str(almaz_clean),
+        "BELYA_BIN_PATH": str(belya_target),
+        "ALMAZ_BIN_PATH": str(almaz_target),
+        "BACKUP_ROOT": str(tmp_path / "backups"),
+    }
+
+    proc_asan = subprocess.run(
+        ["bash", str(install_script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_asan.returncode != 0
+    assert "ASan" in proc_asan.stderr
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert calls[:4] == [
+        "make:belya:test",
+        "make:belya:test_asan",
+        "make:belya:clean",
+        "make:belya:all",
+    ]
+    assert not any("chattr -i" in line for line in calls)
+    assert belya_target.read_text(encoding="utf-8") == "old belya\n"
 

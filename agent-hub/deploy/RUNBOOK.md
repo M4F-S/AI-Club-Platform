@@ -16,7 +16,12 @@ Target host layout: `/opt/agent-hub` served by `agent-hub.service` on explicit n
    .venv/bin/pip install --upgrade pip
    .venv/bin/pip install -e .
    ```
-3. Create `/etc/agent-hub/agent-hub.env` (`chmod 0600`, owned by `root:root`):
+3. Inspect `sophia-caddy`'s container IP on `docker_sophia-net` (when `sophia-caddy` connects to `172.16.2.1:8645`, Uvicorn sees `sophia-caddy`'s container IP as the TCP peer, not the host gateway `172.16.2.1`):
+   ```bash
+   CADDY_IP="$(docker inspect -f '{{.NetworkSettings.Networks.docker_sophia-net.IPAddress}}' sophia-caddy)"
+   echo "sophia-caddy IP: ${CADDY_IP}"
+   ```
+   Create `/etc/agent-hub/agent-hub.env` (`chmod 0600`, owned by `root:root`), substituting `${CADDY_IP}` into `AGENT_HUB_TRUSTED_PROXIES` (CIDR subnets such as `172.16.2.0/24` are also supported if `sophia-caddy`'s IP changes across container recreates):
    ```ini
    AGENT_HUB_BIND_HOSTS=127.0.0.1,172.16.2.1
    AGENT_HUB_PORT=8645
@@ -26,7 +31,7 @@ Target host layout: `/opt/agent-hub` served by `agent-hub.service` on explicit n
    AGENT_HUB_RP_ID=ops.42berlinaiclub.de
    AGENT_HUB_RP_NAME=Sovereign Agent Hub
    AGENT_HUB_SECURE_COOKIES=true
-   AGENT_HUB_TRUSTED_PROXIES=127.0.0.1,::1,172.16.2.1
+   AGENT_HUB_TRUSTED_PROXIES=127.0.0.1,::1,<CADDY_IP>
    AGENT_HUB_INTERNAL_TOKEN=<generate-32-byte-hex>
    OPENROUTER_API_KEY=<existing-vps-openrouter-key>
    OPENCODE_GO_API_KEY=<existing-vps-opencode-key>
@@ -67,7 +72,7 @@ bash /opt/agent-hub/deploy/install_c99_bridge.sh
 
 What the script enforces:
 - Timestamped backup of `/opt/charness`, `/opt/almaz`, `/opt/belya/belya`, and `/opt/almaz/almaz` in `/root/backups/c99-bridge-<ts>/`.
-- Copies `chat_socket.{h,c}` and runs `make test && make test_asan` in both source trees **before** unlocking `chattr -i`.
+- Copies `chat_socket.{h,c}`, runs `make test && make test_asan`, then runs a clean production build (`make clean && make`) and verifies the resulting binary is newly built and NOT linked against `libasan`/`AddressSanitizer` **before** unlocking `chattr -i`.
 - Atomically installs binaries, immediately re-locks `chattr +i` (guaranteed via `EXIT` trap even on error), restarts `belya.service` and `almaz.service`, and verifies `/run/agent-mesh/{belya,almaz}-chat.sock` exist with mode `0660` and answer `{"op":"status"}`.
 
 ---
@@ -88,7 +93,7 @@ read -rs AGENT_HUB_TOTP_SECRET; export AGENT_HUB_TOTP_SECRET; echo
   --full-turn
 ```
 
-Expected: Exit code `0` with `[PASS]` across `health_and_csp`, `auth_2fa_login`, `agents_roster` (8/8), `ops_metrics` (`RSS < 80 MiB`), `crons_4_layers`, `chunked_upload_preview`, `live_turn_and_usage`, `button1_create_handoff`, and `button2_handoff_auto_resume`.
+Expected: Exit code `0` with `[PASS]` across `health_and_csp`, `auth_2fa_login`, `agents_roster` (8/8), `ops_metrics` (`RSS < 80 MiB`), `crons_4_layers`, `chunked_upload_preview` (text, PNG inline image, HTML attachment), `voice_stt`, `live_turn_and_usage`, `button1_create_handoff`, and `button2_handoff_auto_resume`.
 
 ---
 

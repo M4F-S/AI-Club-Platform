@@ -95,9 +95,9 @@ validate_and_reload_caddy() {
         printf '[dry-run] docker exec %q caddy reload --config %q --adapter caddyfile\n' "$CADDY_CONTAINER" "$CADDY_CONTAINER_CONFIG"
         return 0
     fi
-    docker exec "$CADDY_CONTAINER" caddy validate --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile
+    docker exec "$CADDY_CONTAINER" caddy validate --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile || return 1
     log "Reloading ${CADDY_CONTAINER}..."
-    docker exec "$CADDY_CONTAINER" caddy reload --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile
+    docker exec "$CADDY_CONTAINER" caddy reload --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile || return 2
 }
 
 rewrite_caddyfile() {
@@ -213,10 +213,23 @@ with open(script_path, "r", encoding="utf-8") as fh:
 out_lines = []
 for line in original.splitlines(keepends=True):
     if not line.lstrip().startswith("#") and "hermes-ops-srv" in line:
-        line = re.sub(r'(["\']?)hermes-ops-srv\1[ \t]*', "", line)
-        line = re.sub(r"\([ \t]+", "(", line)
-        line = re.sub(r"[ \t]+\)", ")", line)
-        line = re.sub(r'[ \t]+"', '"', line)
+        indent_len = len(line) - len(line.lstrip(" \t"))
+        indent = line[:indent_len]
+        body = line[indent_len:]
+        body = re.sub(
+            r'(?:(?<=[\s(])(["\'])hermes-ops-srv\1|(?<![A-Za-z0-9_.-])hermes-ops-srv(?![A-Za-z0-9_.-]))',
+            "",
+            body,
+        )
+        body = re.sub(r"[ \t]{2,}", " ", body)
+        body = re.sub(r"\([ \t]+", "(", body)
+        body = re.sub(r"[ \t]+\)", ")", body)
+        body = re.sub(
+            r'^((?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=)(["\'])[ \t]*(.*?)[ \t]*\2([ \t]*(?:#.*)?\r?\n?)$',
+            r"\1\2\3\2\4",
+            body,
+        )
+        line = indent + body
     out_lines.append(line)
 updated = "".join(out_lines)
 
@@ -278,26 +291,133 @@ config_path = sys.argv[1]
 with open(config_path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
 
-def transform(obj):
+CONTAINER_LIST_KEYS = {"containers", "docker_containers", "docker"}
+SYSTEMD_LIST_KEYS = ("systemd_units", "services", "systemd_services", "units")
+NEXUS_TOKENS = {"hermes-ops-srv", "nexus", "nexus-bot", "nexus-bot.service"}
+SYSTEMD_REPLACE_TOKENS = {"hermes-ops-srv", "nexus-bot", "nexus-bot.service"}
+
+
+def is_nexus_monitor_dict(obj: dict) -> bool:
+    for key in ("name", "id", "container", "target", "unit", "service"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip().lower() in NEXUS_TOKENS:
+            return True
+    return False
+
+
+def transform_nexus_monitor_dict(obj: dict) -> dict:
+    out = {}
+    had_container = False
+    for k, v in obj.items():
+        kl = k.lower()
+        if kl == "container" and isinstance(v, str) and v.strip().lower() in NEXUS_TOKENS:
+            had_container = True
+            continue
+        if kl in ("name", "id") and isinstance(v, str) and v.strip().lower() in NEXUS_TOKENS:
+            out[k] = "agent-hub"
+        elif kl in ("type", "kind") and isinstance(v, str) and v.strip().lower() in {"docker", "container"}:
+            out[k] = "systemd"
+        elif kl in ("unit", "service", "target") and isinstance(v, str) and v.strip().lower() in NEXUS_TOKENS:
+            out[k] = "agent-hub.service"
+        else:
+            out[k] = transform(v, parent_key=k)
+    if had_container:
+        if not any(existing.lower() in ("unit", "service") for existing in out):
+            out["unit"] = "agent-hub.service"
+        if not any(existing.lower() in ("type", "kind") for existing in out):
+            out["type"] = "systemd"
+    return out
+
+
+def dedup_monitor_list(items: list) -> list:
+    out = []
+    seen_agent_hub_str = False
+    seen_agent_hub_monitor = False
+    for item in items:
+        if item == "agent-hub.service":
+            if seen_agent_hub_str:
+                continue
+            seen_agent_hub_str = True
+        elif isinstance(item, dict):
+            unit_val = item.get("unit") or item.get("service") or item.get("target")
+            name_val = item.get("name") or item.get("id")
+            if unit_val == "agent-hub.service" or name_val == "agent-hub":
+                if seen_agent_hub_monitor:
+                    continue
+                seen_agent_hub_monitor = True
+        out.append(item)
+    return out
+
+
+def transform(obj, parent_key: str = ""):
     if isinstance(obj, str):
-        if obj == "hermes-ops-srv":
-            return "agent-hub.service"
-        if obj == "nexus-bot.service" or obj == "nexus-bot":
+        if obj in SYSTEMD_REPLACE_TOKENS:
             return "agent-hub.service"
         return obj.replace("hermes-ops-srv", "agent-hub").replace("nexus-bot.service", "agent-hub.service")
+
     if isinstance(obj, list):
-        out = []
-        seen_agent_hub = False
-        for item in obj:
-            replaced = transform(item)
-            if replaced == "agent-hub.service":
-                if seen_agent_hub:
+        key_l = parent_key.lower()
+        if key_l in CONTAINER_LIST_KEYS:
+            out = []
+            for item in obj:
+                if isinstance(item, str) and item == "hermes-ops-srv":
                     continue
-                seen_agent_hub = True
-            out.append(replaced)
-        return out
+                if isinstance(item, dict) and is_nexus_monitor_dict(item):
+                    continue
+                out.append(transform(item))
+            return out
+
+        out = []
+        for item in obj:
+            if isinstance(item, dict) and is_nexus_monitor_dict(item):
+                out.append(transform_nexus_monitor_dict(item))
+            else:
+                out.append(transform(item))
+        return dedup_monitor_list(out)
+
     if isinstance(obj, dict):
-        return {k: transform(v) for k, v in obj.items()}
+        if is_nexus_monitor_dict(obj):
+            return transform_nexus_monitor_dict(obj)
+
+        out = {}
+        removed_from_containers = False
+        for k, v in obj.items():
+            kl = k.lower()
+            if kl in CONTAINER_LIST_KEYS and isinstance(v, list):
+                new_list = []
+                for item in v:
+                    if isinstance(item, str) and item == "hermes-ops-srv":
+                        removed_from_containers = True
+                        continue
+                    if isinstance(item, dict) and is_nexus_monitor_dict(item):
+                        removed_from_containers = True
+                        continue
+                    new_list.append(transform(item))
+                out[k] = new_list
+            elif kl in NEXUS_TOKENS and isinstance(v, dict):
+                target_key = "agent-hub"
+                if target_key not in out and target_key not in obj:
+                    out[target_key] = transform_nexus_monitor_dict(v)
+            else:
+                out[k] = transform(v, parent_key=k)
+
+        if removed_from_containers:
+            systemd_key = None
+            for candidate in SYSTEMD_LIST_KEYS:
+                for existing_k in out:
+                    if existing_k.lower() == candidate and isinstance(out[existing_k], list):
+                        if all(isinstance(el, str) for el in out[existing_k]):
+                            systemd_key = existing_k
+                            break
+                if systemd_key is not None:
+                    break
+            if systemd_key is not None:
+                if "agent-hub.service" not in out[systemd_key]:
+                    out[systemd_key].append("agent-hub.service")
+            else:
+                out["systemd_units"] = ["agent-hub.service"]
+        return out
+
     return obj
 
 updated = transform(data)
@@ -400,10 +520,14 @@ do_cutover() {
     rewrite_caddyfile "$CADDYFILE" "$TARGET_DOMAIN" "$UPSTREAM_ADDR" "$DRY_RUN"
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
-        if ! validate_and_reload_caddy; then
-            log "ERROR: Caddy validation/reload failed; restoring ${BACKUP_DIR}/Caddyfile..."
+        local caddy_rc=0
+        validate_and_reload_caddy || caddy_rc=$?
+        if [[ "$caddy_rc" -ne 0 ]]; then
+            log "ERROR: Caddy validation/reload failed (rc=${caddy_rc}); restoring ${BACKUP_DIR}/Caddyfile..."
             cp -a "${BACKUP_DIR}/Caddyfile" "$CADDYFILE"
-            docker exec "$CADDY_CONTAINER" caddy reload --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile || true
+            if [[ "$caddy_rc" -eq 2 ]]; then
+                docker exec "$CADDY_CONTAINER" caddy reload --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile || true
+            fi
             die "Aborted cutover due to Caddy failure."
         fi
 

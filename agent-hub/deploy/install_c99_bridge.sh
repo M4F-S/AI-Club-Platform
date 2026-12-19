@@ -4,7 +4,8 @@
 #
 # Guarantees:
 #   - Timestamped backups in /root/backups/c99-bridge-<ts>/ before modifying anything.
-#   - Runs standalone + per-daemon `make test && make test_asan` BEFORE unlocking `chattr -i`.
+#   - Runs standalone + per-daemon `make test && make test_asan` followed by a clean
+#     production build (`make clean && make`) and ASan-free binary check BEFORE `chattr -i`.
 #   - Atomic same-filesystem install + immediate `chattr +i` re-lock (also enforced via EXIT trap).
 #   - Restarts belya.service & almaz.service and verifies 0660 socket permissions.
 #
@@ -139,19 +140,80 @@ check_bridge_wiring() {
     fi
 }
 
+verify_production_binary() {
+    local built_bin="$1"
+    local daemon_name="$2"
+    local build_marker="$3"
+
+    [[ -x "$built_bin" ]] || die "${daemon_name}: production binary missing or not executable: ${built_bin}"
+    if [[ -n "$build_marker" && -e "$build_marker" && "$built_bin" -ot "$build_marker" ]]; then
+        die "${daemon_name}: production binary ${built_bin} appears stale (older than clean build)"
+    fi
+
+    local check_out=""
+    if command -v ldd >/dev/null 2>&1; then
+        check_out="$(ldd "$built_bin" 2>/dev/null || true)"
+        if grep -qiE 'libasan|libubsan|AddressSanitizer' <<<"$check_out"; then
+            die "${daemon_name}: refusing to install ASan/UBSan-linked binary (${built_bin}, detected via ldd)"
+        fi
+    elif command -v otool >/dev/null 2>&1; then
+        check_out="$(otool -L "$built_bin" 2>/dev/null || true)"
+        if grep -qiE 'libasan|libubsan|libclang_rt\.asan|AddressSanitizer' <<<"$check_out"; then
+            die "${daemon_name}: refusing to install ASan/UBSan-linked binary (${built_bin}, detected via otool)"
+        fi
+    fi
+
+    if command -v nm >/dev/null 2>&1; then
+        check_out="$(nm -u "$built_bin" 2>/dev/null || nm -D "$built_bin" 2>/dev/null || nm "$built_bin" 2>/dev/null || true)"
+        if grep -qE '__asan_init|__asan_report|__ubsan_handle' <<<"$check_out"; then
+            die "${daemon_name}: refusing to install ASan/UBSan-instrumented binary (${built_bin}, detected via nm)"
+        fi
+    fi
+
+    if command -v strings >/dev/null 2>&1; then
+        if strings "$built_bin" 2>/dev/null | grep -E 'libasan|__asan_init|AddressSanitizer' >/dev/null; then
+            die "${daemon_name}: refusing to install ASan-instrumented binary (${built_bin}, detected via strings)"
+        fi
+    fi
+
+    log "Verified clean production binary for ${daemon_name}: ${built_bin} (newly built, no ASan/UBSan linkage)"
+}
+
 build_and_test_tree() {
     local tree="$1"
     local daemon_name="$2"
-    log "Building and running full C99 test + ASan/UBSan suite for ${daemon_name} in ${tree}..."
+    log "Building and running full C99 test + ASan/UBSan suite + clean production build for ${daemon_name} in ${tree}..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        printf '[dry-run] (cd %q && make test && make test_asan)\n' "$tree"
+        printf '[dry-run] (cd %q && make test && make test_asan && make clean && make)\n' "$tree"
+        printf '[dry-run] Verify newly built %s production binary is NOT linked against libasan/AddressSanitizer\n' "$daemon_name"
         return 0
     fi
     (
         cd "$tree"
         make test
         make test_asan
+        make clean
     )
+
+    local old_bin=""
+    if old_bin="$(find_built_binary "$tree" "$daemon_name")"; then
+        log "WARN: make clean did not remove pre-existing binary ${old_bin}; removing before production build..."
+        rm -f "$old_bin"
+    fi
+
+    local build_marker
+    build_marker="$(mktemp)"
+    TMP_FILES+=("$build_marker")
+
+    (
+        cd "$tree"
+        make
+    )
+
+    local built_bin=""
+    built_bin="$(find_built_binary "$tree" "$daemon_name")" \
+        || die "Could not locate newly built ${daemon_name} production binary in ${tree}"
+    verify_production_binary "$built_bin" "$daemon_name" "$build_marker"
 }
 
 atomic_install_locked_binary() {
@@ -312,7 +374,7 @@ main() {
     run_cmd cp -p "${BRIDGE_SRC_DIR}/chat_socket.h" "${almaz_target_dir}/chat_socket.h"
     run_cmd cp -p "${BRIDGE_SRC_DIR}/chat_socket.c" "${almaz_target_dir}/chat_socket.c"
 
-    # 4. Verify wiring and run make test && make test_asan in both trees BEFORE chattr -i.
+    # 4. Verify wiring, run make test && make test_asan, clean production build, and ASan-free check BEFORE chattr -i.
     if [[ "$DRY_RUN" -eq 0 ]]; then
         check_bridge_wiring "$BELYA_SRC_DIR" "$belya_target_dir" "belya"
         check_bridge_wiring "$ALMAZ_SRC_DIR" "$almaz_target_dir" "almaz"

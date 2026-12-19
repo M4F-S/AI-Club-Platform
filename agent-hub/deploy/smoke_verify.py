@@ -15,17 +15,22 @@ Verifies:
   3. GET /api/agents lists all 8 fleet agents + session listing
   4. GET /api/ops/metrics (agent-hub RSS < 80 MiB)
   5. GET /api/crons across all 4 layers (hermes, c99, systemd, host_cron)
-  6. Chunked upload + safe preview headers (nosniff & forced attachment on HTML)
-  7. Button 1 Create Handoff & optional --full-turn live turn + Button 2 Handoff & Auto-Resume
+  6. Chunked upload + image staging + safe preview headers (PNG inline, nosniff, HTML attachment)
+  7. Audio STT verification via POST /api/voice/transcribe (silent WAV)
+  8. Button 1 Create Handoff & optional --full-turn live turn + Button 2 Handoff & Auto-Resume
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
+import struct
 import sys
+import wave
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -107,6 +112,35 @@ def _parse_sse_stream(response: httpx.Response) -> list[tuple[str, dict[str, Any
             data_lines.append(line[len("data:") :].strip())
     _flush()
     return events
+
+
+def _make_minimal_png() -> bytes:
+    """Build a valid 1x1 RGBA PNG using only the Python standard library."""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    raw_scanline = b"\x00\x20\x90\xff\xff"
+    idat = zlib.compress(raw_scanline)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _make_silent_wav(duration_ms: int = 250, sample_rate: int = 16000) -> bytes:
+    """Build a tiny valid 16-bit mono silent PCM WAV payload."""
+    num_frames = max(1, int(sample_rate * duration_ms / 1000))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * num_frames)
+    return buf.getvalue()
 
 
 def _verify_security_headers(headers: httpx.Headers, label: str) -> None:
@@ -266,9 +300,21 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
             (u for u in metrics.get("units", []) if u.get("name") == "agent-hub.service"),
             None,
         )
-        rss_detail = "agent-hub.service memory_bytes unavailable (non-systemd host)"
-        if hub_unit is not None and int(hub_unit.get("memory_bytes") or 0) > 0:
-            rss_mib = int(hub_unit["memory_bytes"]) / (1024.0 * 1024.0)
+        require_rss = bool(args.require_all_online or args.require_rss)
+        mem_bytes = int(hub_unit.get("memory_bytes") or 0) if hub_unit is not None else 0
+        if hub_unit is None or mem_bytes <= 0:
+            if require_rss:
+                reason = (
+                    "agent-hub.service missing from /api/ops/metrics units"
+                    if hub_unit is None
+                    else f"agent-hub.service reported non-positive memory_bytes={mem_bytes}"
+                )
+                raise AssertionError(
+                    f"{reason} (strict RSS check active via --require-all-online/--require-rss)"
+                )
+            rss_detail = "agent-hub.service memory_bytes unavailable (non-systemd host)"
+        else:
+            rss_mib = mem_bytes / (1024.0 * 1024.0)
             if rss_mib >= args.max_rss_mib:
                 raise AssertionError(
                     f"agent-hub.service RSS {rss_mib:.1f} MiB exceeds budget {args.max_rss_mib:.1f} MiB"
@@ -304,7 +350,7 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
             )
         )
 
-        # 6. Chunked upload + safe preview headers
+        # 6. Chunked upload + image staging + safe preview headers
         target_agent = args.agent
         txt_att = _chunked_upload(
             client,
@@ -318,6 +364,32 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
         txt_preview.raise_for_status()
         if txt_preview.headers.get("x-content-type-options", "").lower() != "nosniff":
             raise AssertionError("Text upload preview missing X-Content-Type-Options: nosniff")
+
+        png_payload = _make_minimal_png()
+        png_att = _chunked_upload(
+            client,
+            csrf_headers,
+            agent_id=target_agent,
+            filename="smoke-pixel.png",
+            mime_type="image/png",
+            payload=png_payload,
+        )
+        if png_att.get("kind") != "image":
+            raise AssertionError(f"Expected PNG upload kind='image', got {png_att!r}")
+        png_preview = client.get(f"/api/uploads/{png_att['upload_id']}/preview")
+        png_preview.raise_for_status()
+        if png_preview.headers.get("x-content-type-options", "").lower() != "nosniff":
+            raise AssertionError("PNG upload preview missing X-Content-Type-Options: nosniff")
+        png_ct = png_preview.headers.get("content-type", "").lower()
+        if not png_ct.startswith("image/png"):
+            raise AssertionError(f"PNG upload preview expected image/png, got {png_ct!r}")
+        png_disp = png_preview.headers.get("content-disposition", "").lower()
+        if "attachment" in png_disp:
+            raise AssertionError(
+                f"Safe PNG preview should render inline, not attachment (got {png_disp!r})"
+            )
+        if not png_preview.content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise AssertionError("PNG upload preview did not return valid PNG bytes")
 
         html_att = _chunked_upload(
             client,
@@ -340,11 +412,54 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
             CheckResult(
                 "chunked_upload_preview",
                 "PASS",
-                f"Uploaded & verified safe previews for agent={target_agent} (nosniff + HTML attachment)",
+                f"Uploaded & verified safe previews for agent={target_agent} "
+                "(text + inline image/png + HTML attachment + nosniff)",
             )
         )
 
-        # 7. Button 1 Create Handoff & optional --full-turn live turn + Button 2 Handoff & Auto-Resume
+        # 7. Audio STT verification via POST /api/voice/transcribe
+        if args.skip_stt:
+            results.append(CheckResult("voice_stt", "SKIP", "Skipped via --skip-stt"))
+        else:
+            wav_payload = _make_silent_wav()
+            stt_resp = client.post(
+                "/api/voice/transcribe",
+                files={"file": ("smoke-silence.wav", wav_payload, "audio/wav")},
+                data={"agent_id": target_agent},
+                headers=csrf_headers,
+                timeout=args.turn_timeout,
+            )
+            if stt_resp.status_code == 200:
+                stt_data = stt_resp.json()
+                if "transcript" not in stt_data or not stt_data.get("upload_id"):
+                    raise AssertionError(f"Unexpected /api/voice/transcribe response: {stt_data}")
+                results.append(
+                    CheckResult(
+                        "voice_stt",
+                        "PASS",
+                        f"upload_id={str(stt_data['upload_id'])[:8]} "
+                        f"duration_s={stt_data.get('duration_s', 0)} "
+                        f"transcript_len={len(str(stt_data.get('transcript', '')))}",
+                    )
+                )
+            elif (
+                stt_resp.status_code == 503
+                and "OPENROUTER_API_KEY" in stt_resp.text
+                and not args.require_all_online
+            ):
+                results.append(
+                    CheckResult(
+                        "voice_stt",
+                        "SKIP",
+                        "OPENROUTER_API_KEY not configured on target server (HTTP 503 tolerated outside --require-all-online)",
+                    )
+                )
+            else:
+                raise AssertionError(
+                    f"/api/voice/transcribe failed with HTTP {stt_resp.status_code}: {stt_resp.text}"
+                )
+
+        # 8. Button 1 Create Handoff & optional --full-turn live turn + Button 2 Handoff & Auto-Resume
         if args.skip_handoff:
             results.append(CheckResult("handoff_checks", "SKIP", "Skipped via --skip-handoff"))
         else:
@@ -484,12 +599,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-all-online",
         action="store_true",
-        help="Fail if any of the 8 fleet agents is offline",
+        help="Fail if any of the 8 fleet agents is offline, RSS metrics are absent, or STT is unconfigured",
+    )
+    parser.add_argument(
+        "--require-rss",
+        action="store_true",
+        help="Fail if agent-hub.service is missing from /api/ops/metrics units or reports memory_bytes <= 0",
     )
     parser.add_argument(
         "--full-turn",
         action="store_true",
         help="Execute live agent turn, token usage check, and Button 2 Handoff & Auto-Resume",
+    )
+    parser.add_argument(
+        "--skip-stt",
+        action="store_true",
+        help="Skip voice STT verification via POST /api/voice/transcribe",
     )
     parser.add_argument(
         "--skip-handoff",

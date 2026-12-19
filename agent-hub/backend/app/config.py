@@ -53,7 +53,7 @@ class Settings:
     step_up_ttl_seconds: int = 900
     lockout_max_attempts: int = 5
     lockout_window_seconds: int = 900
-    trusted_proxy_ips: tuple[str, ...] = ("127.0.0.1", "::1", "172.16.2.1")
+    trusted_proxy_ips: tuple[str, ...] = ("127.0.0.1", "::1", "172.16.2.0/24")
     bind_hosts: tuple[str, ...] = DEFAULT_BIND_HOSTS
     bind_port: int = DEFAULT_BIND_PORT
     static_dir: Path | None = DEFAULT_STATIC_DIR
@@ -115,7 +115,7 @@ class Settings:
             rp_name=os.environ.get("AGENT_HUB_RP_NAME", "Sovereign Agent Hub"),
             allowed_origins=_parse_csv(os.environ.get("AGENT_HUB_ALLOWED_ORIGINS")),
             trusted_proxy_ips=_parse_csv(
-                os.environ.get("AGENT_HUB_TRUSTED_PROXIES", "127.0.0.1,::1,172.16.2.1")
+                os.environ.get("AGENT_HUB_TRUSTED_PROXIES", "127.0.0.1,::1,172.16.2.0/24")
             ),
             bind_hosts=bind_hosts,
             bind_port=bind_port,

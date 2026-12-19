@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,10 +77,40 @@ def session_cookie_name(settings: Settings) -> str:
     return COOKIE_NAME_SECURE if settings.secure_cookies else COOKIE_NAME_DEV
 
 
+def _is_trusted_proxy(host: str, trusted_entries: Sequence[str]) -> bool:
+    """Return True if host matches any exact IP or CIDR subnet in trusted_entries."""
+    if not host or not trusted_entries:
+        return False
+    if host in trusted_entries:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    for entry in trusted_entries:
+        token = entry.strip()
+        if not token:
+            continue
+        if "/" in token:
+            try:
+                net = ipaddress.ip_network(token, strict=False)
+            except ValueError:
+                continue
+            if addr.version == net.version and addr in net:
+                return True
+        else:
+            try:
+                if addr == ipaddress.ip_address(token):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def extract_client_ip(request: Request, settings: Settings) -> str:
-    """Extract client IP, trusting proxy headers only from configured proxy peers."""
+    """Extract client IP, trusting proxy headers only from configured proxy peers/CIDRs."""
     peer_host = request.client.host if request.client else "unknown"
-    if peer_host in settings.trusted_proxy_ips:
+    if _is_trusted_proxy(peer_host, settings.trusted_proxy_ips):
         real_ip = request.headers.get("x-real-ip", "").strip()
         if real_ip:
             return real_ip
@@ -86,7 +118,7 @@ def extract_client_ip(request: Request, settings: Settings) -> str:
         if forwarded_for:
             hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
             for hop in reversed(hops):
-                if hop not in settings.trusted_proxy_ips:
+                if not _is_trusted_proxy(hop, settings.trusted_proxy_ips):
                     return hop
             if hops:
                 return hops[0]
