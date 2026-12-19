@@ -12,11 +12,31 @@
   let username = $state('');
   let password = $state('');
   let totpCode = $state('');
+  let requireTotp = $state(false);
   let showServerUrl = $state(false);
   let serverUrlDraft = $state('');
 
   $effect(() => {
     serverUrlDraft = auth.serverUrl;
+  });
+
+  $effect(() => {
+    const base = auth.serverUrl.trim().replace(/\/+$/, '');
+    const url = `${base}/api/auth/config`;
+    let cancelled = false;
+    fetch(url, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.require_totp === 'boolean') {
+          requireTotp = data.require_totp;
+        }
+      })
+      .catch(() => {
+        // Keep TOTP hidden if config endpoint is unreachable (e.g. offline demo)
+      });
+    return () => {
+      cancelled = true;
+    };
   });
 
   async function handleSubmit(event: SubmitEvent): Promise<void> {
@@ -28,7 +48,7 @@
     const ok = await auth.login({
       username: username.trim(),
       password,
-      totp_code: totpCode.trim() || undefined,
+      totp_code: requireTotp ? totpCode.replace(/\D/g, '').slice(0, 6) || undefined : undefined,
     });
     if (ok) {
       password = '';
@@ -115,25 +135,25 @@
         />
       </div>
 
-      <div class="field-group">
-        <label class="field-label" for="login-totp">
-          <span>6-Digit TOTP Code</span>
-          <span class="mono" style="color: var(--text-muted); font-weight: 400;">MFA</span>
-        </label>
-        <input
-          id="login-totp"
-          class="field-input mono"
-          type="text"
-          inputmode="numeric"
-          autocomplete="one-time-code"
-          maxlength={6}
-          pattern="[0-9]{6}"
-          placeholder="000000"
-          value={totpCode}
-          oninput={handleTotpInput}
-          disabled={auth.loading}
-        />
-      </div>
+      {#if requireTotp}
+        <div class="field-group">
+          <label class="field-label" for="login-totp">
+            <span>6-Digit TOTP Code</span>
+            <span class="mono" style="color: var(--text-muted); font-weight: 400;">MFA</span>
+          </label>
+          <input
+            id="login-totp"
+            class="field-input mono"
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            placeholder="000000"
+            value={totpCode}
+            oninput={handleTotpInput}
+            disabled={auth.loading}
+          />
+        </div>
+      {/if}
 
       <button
         type="button"

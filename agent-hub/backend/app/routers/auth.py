@@ -119,6 +119,13 @@ def _issue_session_response(
     }
 
 
+@router.get("/config")
+async def auth_config(request: Request) -> dict[str, bool]:
+    """Public auth capabilities so LoginView only renders TOTP when enabled."""
+    settings: Settings = request.app.state.settings
+    return {"require_totp": bool(settings.require_totp)}
+
+
 @router.post("/login")
 async def login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     """Authenticate with Argon2id password + mandatory RFC 6238 TOTP."""
@@ -157,11 +164,14 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
 
         stored_hash = str(user_row["password_hash"]) if user_row else None
         password_ok = verify_password(stored_hash, body.password)
-        totp_ok = (
-            verify_totp(str(user_row["totp_secret"]), body.totp_code)
-            if user_row
-            else False
-        )
+        if settings.require_totp:
+            totp_ok = (
+                verify_totp(str(user_row["totp_secret"]), body.totp_code)
+                if user_row
+                else False
+            )
+        else:
+            totp_ok = True
         active_ok = bool(user_row["is_active"]) if user_row else False
 
         if not (user_row and active_ok and password_ok and totp_ok):
@@ -185,7 +195,11 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
             await conn.commit()
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid credentials or TOTP code",
+                detail=(
+                    "Invalid credentials or TOTP code"
+                    if settings.require_totp
+                    else "Invalid username or password"
+                ),
             )
 
         auth_mode = "bearer" if body.client_type == "native" else "cookie"
@@ -285,7 +299,8 @@ async def me(
         "session_id": principal.session_id,
         "csrf_token": principal.csrf_token if principal.auth_mode == "cookie" else None,
         "last_mfa_at": principal.last_mfa_at,
-        "step_up_valid": (now - principal.last_mfa_at) <= settings.step_up_ttl_seconds,
+        "step_up_valid": (not settings.require_totp)
+        or ((now - principal.last_mfa_at) <= settings.step_up_ttl_seconds),
     }
 
 
@@ -302,6 +317,18 @@ async def step_up(
     client_ip = extract_client_ip(request, settings)
 
     async with db.connect() as conn:
+        if not settings.require_totp:
+            await conn.execute(
+                "UPDATE auth_sessions SET last_mfa_at = ? WHERE id = ?",
+                (now, principal.session_id),
+            )
+            await conn.commit()
+            return {
+                "ok": True,
+                "last_mfa_at": now,
+                "expires_in": settings.step_up_ttl_seconds,
+            }
+
         if await is_locked_out(
             conn,
             username=principal.username,

@@ -45,6 +45,7 @@ class Settings:
     vapid_public_key: str = ""
     vapid_subject: str = "mailto:admin@localhost"
     secure_cookies: bool = True
+    require_totp: bool = True
     rp_id: str = "ops.42berlinaiclub.de"
     rp_name: str = "Sovereign Agent Hub"
     allowed_origins: tuple[str, ...] = ()
@@ -111,6 +112,7 @@ class Settings:
             vapid_public_key=os.environ.get("AGENT_HUB_VAPID_PUBLIC_KEY", ""),
             vapid_subject=os.environ.get("AGENT_HUB_VAPID_SUBJECT", "mailto:admin@localhost"),
             secure_cookies=_parse_bool(os.environ.get("AGENT_HUB_SECURE_COOKIES"), True),
+            require_totp=_parse_bool(os.environ.get("AGENT_HUB_REQUIRE_TOTP"), True),
             rp_id=os.environ.get("AGENT_HUB_RP_ID", "ops.42berlinaiclub.de"),
             rp_name=os.environ.get("AGENT_HUB_RP_NAME", "Sovereign Agent Hub"),
             allowed_origins=_parse_csv(os.environ.get("AGENT_HUB_ALLOWED_ORIGINS")),

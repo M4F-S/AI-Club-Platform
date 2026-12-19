@@ -64,6 +64,7 @@ class Principal:
     csrf_token: str
     last_mfa_at: float
     session_id: str = ""
+    totp_required: bool = True
 
 
 def hash_password(password: str) -> str:
@@ -88,7 +89,7 @@ def verify_password(stored_hash: str | None, password: str) -> bool:
 
 def verify_totp(secret: str, code: str) -> bool:
     """Verify a 6-digit RFC 6238 TOTP code with +/- 1 step window."""
-    cleaned = code.strip()
+    cleaned = re.sub(r"\s+", "", code or "")
     if not _TOTP_RE.fullmatch(cleaned) or not secret:
         return False
     return bool(pyotp.TOTP(secret).verify(cleaned, valid_window=1))
@@ -366,11 +367,14 @@ async def require_principal(request: Request) -> Principal:
         csrf_token=str(row["csrf_token"]),
         last_mfa_at=float(row["last_mfa_at"]),
         session_id=str(row["session_id"]),
+        totp_required=bool(settings.require_totp),
     )
 
 
 def require_step_up(principal: Principal = Depends(require_principal)) -> Principal:
     """Enforce recent MFA verification (TOTP or Passkey within last 15 minutes)."""
+    if not principal.totp_required:
+        return principal
     now = time.time()
     if principal.last_mfa_at <= 0 or (now - principal.last_mfa_at) > STEP_UP_TTL_SECONDS:
         raise HTTPException(
