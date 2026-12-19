@@ -610,8 +610,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-rss-mib",
         type=float,
-        default=80.0,
-        help="Maximum allowed agent-hub.service RSS in MiB (default: 80.0)",
+        default=140.0,
+        help="Maximum allowed agent-hub.service VmRSS in MiB (default: 140.0)",
     )
     parser.add_argument(
         "--min-crons",

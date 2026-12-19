@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import ipaddress
 import json
 import re
 import secrets
+import sys
 import time
 import uuid
 from collections.abc import Sequence
@@ -27,9 +29,29 @@ STEP_UP_TTL_SECONDS = 900
 SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _TOTP_RE = re.compile(r"^\d{6}$")
 
+_GLIBC_MALLOC_TRIM: Any = None
+if sys.platform.startswith("linux"):
+    try:
+        _libc = ctypes.CDLL("libc.so.6")
+        _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        _libc.malloc_trim.restype = ctypes.c_int
+        _GLIBC_MALLOC_TRIM = _libc.malloc_trim
+    except OSError:
+        _GLIBC_MALLOC_TRIM = None
+
+
+def _release_argon2_arena() -> None:
+    if _GLIBC_MALLOC_TRIM is not None:
+        try:
+            _GLIBC_MALLOC_TRIM(0)
+        except OSError:
+            pass
+
+
 _password_hasher = PasswordHasher(type=Type.ID)
 # Precomputed dummy Argon2id hash so unknown-username checks still spend hash time.
 _DUMMY_PASSWORD_HASH = _password_hasher.hash("dummy-timing-equalizer-value")
+_release_argon2_arena()
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +68,10 @@ class Principal:
 
 def hash_password(password: str) -> str:
     """Hash a plaintext password using Argon2id."""
-    return _password_hasher.hash(password)
+    try:
+        return _password_hasher.hash(password)
+    finally:
+        _release_argon2_arena()
 
 
 def verify_password(stored_hash: str | None, password: str) -> bool:
@@ -56,6 +81,8 @@ def verify_password(stored_hash: str | None, password: str) -> bool:
         ok = _password_hasher.verify(target_hash, password)
     except (VerifyMismatchError, InvalidHashError, VerificationError):
         return False
+    finally:
+        _release_argon2_arena()
     return bool(stored_hash) and ok
 
 

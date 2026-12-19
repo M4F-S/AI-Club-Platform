@@ -64,8 +64,8 @@ APPROVAL_TOOLS: frozenset[str] = frozenset({"restart_agent", "control_hermes_cro
 STEP_UP_TOOLS: frozenset[str] = frozenset({"reload_caddy", "prune_dangling_images"})
 FORBIDDEN_TOOLS: frozenset[str] = frozenset({"host_shell", "vps_reboot", "volume_prune"})
 
-DEFAULT_OPENCODE_MODEL = "deepseek-v4-flash"
-DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
+DEFAULT_OPENCODE_MODEL = "deepseek-v4.1-flash"
+DEFAULT_OPENROUTER_MODEL = "google/gemini-3.8-flash"
 DEFAULT_APPROVAL_TTL_SECONDS = 600.0
 
 _SYSTEM_PROMPT = (
@@ -538,12 +538,16 @@ class OpsCopilotAdapter(AgentAdapter):
                         )
                     )
                 else:
+                    req_headers = {
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "SovereignAgentHub/1.0",
+                    }
+                    if provider_name == "opencode" or "opencode.ai" in base_url:
+                        req_headers["x-opencode-session"] = "agent-hub-ops"
                     resp = await self._http_client.post(
                         f"{base_url}/chat/completions",
-                        headers={
-                            "Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json",
-                        },
+                        headers=req_headers,
                         json={
                             "model": model,
                             "messages": safe_messages,

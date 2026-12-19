@@ -889,7 +889,7 @@ async def test_ops_copilot_step_up_tools_fallback_ladder_and_secret_scrubbing(
         assert caddy_reloaded == 1
         assert any("opencode.example" in url for url, _ in seen_requests)
         assert any(
-            "openrouter.example" in url and body["model"] == "google/gemini-2.5-flash"
+            "openrouter.example" in url and body["model"] == "google/gemini-3.8-flash"
             for url, body in seen_requests
         )
         # Ensure secret was scrubbed across BOTH OpenCode and OpenRouter egress requests

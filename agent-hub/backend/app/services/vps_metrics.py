@@ -171,6 +171,23 @@ def _parse_proc_loadavg(text: str) -> tuple[float, float, float] | None:
         return None
 
 
+def _read_proc_vmrss_bytes(pid: int) -> int | None:
+    """Read true process VmRSS bytes from /proc/<pid>/status (excludes kernel page cache)."""
+    if pid <= 0:
+        return None
+    status_path = Path(f"/proc/{pid}/status")
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) * 1024
+    return None
+
+
 def _parse_systemctl_show_output(stdout: str, requested_units: Sequence[str]) -> list[UnitHealth]:
     """Parse `systemctl show <units...>` key=value blocks into UnitHealth entries."""
     blocks = [b.strip() for b in stdout.strip().split("\n\n") if b.strip()]
@@ -198,6 +215,11 @@ def _parse_systemctl_show_output(stdout: str, requested_units: Sequence[str]) ->
                 mem_bytes = 0
         except ValueError:
             mem_bytes = 0
+        # Prefer actual process VmRSS when /proc/<pid>/status is available; cgroup
+        # MemoryCurrent also counts kernel file-cache pages from read-only SQLite scans.
+        proc_rss = _read_proc_vmrss_bytes(pid)
+        if proc_rss is not None and proc_rss > 0:
+            mem_bytes = proc_rss
         healthy = active_state == "active"
         units.append(
             UnitHealth(

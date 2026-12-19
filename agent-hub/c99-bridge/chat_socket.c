@@ -1423,9 +1423,7 @@ static void handle_turn(ChatSocketServer *srv,
         } else {
             ChatJsonBuf b;
             json_buf_init(&b);
-            json_buf_append_printf(
-                &b,
-                "{\"event\":\"done\",\"usage\":{\"context_tokens\":%llu,"
+            json_buf_append_printf(&b, "{\"event\":\"done\",\"usage\":{\"context_tokens\":%llu,"
                 "\"prompt_tokens\":%llu,\"cached_tokens\":%llu}}",
                 (unsigned long long)usage.context_tokens,
                 (unsigned long long)usage.prompt_tokens,

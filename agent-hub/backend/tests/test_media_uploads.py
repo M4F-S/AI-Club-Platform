@@ -673,7 +673,7 @@ async def test_audio_and_video_preprocessing_with_ffmpeg_and_openrouter_mock(
         or_req = openrouter_calls[0]
         assert or_req["headers"].get("authorization") == f"Bearer {FAKE_OPENROUTER_KEY}"
         or_body = or_req["body"]
-        assert or_body["model"] == "google/gemini-2.5-flash"
+        assert or_body["model"] == "google/gemini-3.8-flash"
         parts = or_body["messages"][0]["content"]
         audio_part = next(p for p in parts if p["type"] == "input_audio")
         assert audio_part["input_audio"]["format"] == "mp3"

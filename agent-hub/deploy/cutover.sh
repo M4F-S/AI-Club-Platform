@@ -91,13 +91,15 @@ run_cmd() {
 validate_and_reload_caddy() {
     log "Validating Caddyfile inside ${CADDY_CONTAINER}..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        printf '[dry-run] docker exec %q caddy validate --config %q --adapter caddyfile\n' "$CADDY_CONTAINER" "$CADDY_CONTAINER_CONFIG"
-        printf '[dry-run] docker exec %q caddy reload --config %q --adapter caddyfile\n' "$CADDY_CONTAINER" "$CADDY_CONTAINER_CONFIG"
+        printf '[dry-run] docker exec -i %q sh -c "cat > /tmp/Caddyfile" < %q\n' "$CADDY_CONTAINER" "$CADDYFILE"
+        printf '[dry-run] docker exec %q caddy validate --config /tmp/Caddyfile --adapter caddyfile\n' "$CADDY_CONTAINER"
+        printf '[dry-run] docker exec %q caddy reload --config /tmp/Caddyfile --adapter caddyfile\n' "$CADDY_CONTAINER"
         return 0
     fi
-    docker exec "$CADDY_CONTAINER" caddy validate --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile || return 1
+    docker exec -i "$CADDY_CONTAINER" sh -c 'cat > /tmp/Caddyfile' < "$CADDYFILE" || return 1
+    docker exec "$CADDY_CONTAINER" caddy validate --config /tmp/Caddyfile --adapter caddyfile || return 1
     log "Reloading ${CADDY_CONTAINER}..."
-    docker exec "$CADDY_CONTAINER" caddy reload --config "$CADDY_CONTAINER_CONFIG" --adapter caddyfile || return 2
+    docker exec "$CADDY_CONTAINER" caddy reload --config /tmp/Caddyfile --adapter caddyfile || return 2
 }
 
 rewrite_caddyfile() {
@@ -172,16 +174,10 @@ if dry_run:
     print(f"[dry-run] Would {action} {domain} block in {caddyfile_path}:\n{new_block}")
     sys.exit(0)
 
-target_dir = os.path.dirname(os.path.abspath(caddyfile_path))
-fd, tmp_path = tempfile.mkstemp(prefix=".Caddyfile.tmp.", dir=target_dir)
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        out.write(updated_text)
-    os.chmod(tmp_path, 0o644)
-    os.replace(tmp_path, caddyfile_path)
-finally:
-    if os.path.exists(tmp_path):
-        os.unlink(tmp_path)
+# Write in-place to preserve the inode for single-file Docker bind mounts (:ro).
+with open(caddyfile_path, "w", encoding="utf-8") as out:
+    out.write(updated_text)
+os.chmod(caddyfile_path, 0o644)
 PY
 }
 

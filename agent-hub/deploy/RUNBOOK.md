@@ -18,7 +18,7 @@ Target host layout: `/opt/agent-hub` served by `agent-hub.service` on explicit n
    ```
 3. Inspect `sophia-caddy`'s container IP on `docker_sophia-net` (when `sophia-caddy` connects to `172.16.2.1:8645`, Uvicorn sees `sophia-caddy`'s container IP as the TCP peer, not the host gateway `172.16.2.1`):
    ```bash
-   CADDY_IP="$(docker inspect -f '{{.NetworkSettings.Networks.docker_sophia-net.IPAddress}}' sophia-caddy)"
+   CADDY_IP="$(docker inspect -f '{{(index .NetworkSettings.Networks "docker_sophia-net").IPAddress}}' sophia-caddy)"
    echo "sophia-caddy IP: ${CADDY_IP}"
    ```
    Create `/etc/agent-hub/agent-hub.env` (`chmod 0600`, owned by `root:root`), substituting `${CADDY_IP}` into `AGENT_HUB_TRUSTED_PROXIES` (CIDR subnets such as `172.16.2.0/24` are also supported if `sophia-caddy`'s IP changes across container recreates):
@@ -46,8 +46,9 @@ Target host layout: `/opt/agent-hub` served by `agent-hub.service` on explicit n
    .venv/bin/python -m app.seed_admin --username admin
    ```
    Scan or store the printed `Provisioning URI` / `TOTP Secret` in your password manager/authenticator. To rotate TOTP later, re-run with `--reset-totp`.
-5. Install and start the hardened systemd unit:
+5. Allow only the private `docker_sophia-net` bridge (`172.16.2.0/24`) to reach `172.16.2.1:8645` through UFW, then install and start the hardened systemd unit:
    ```bash
+   ufw allow from 172.16.2.0/24 to 172.16.2.1 port 8645 proto tcp comment "sophia-caddy to agent-hub"
    install -m 0644 /opt/agent-hub/deploy/agent-hub.service /etc/systemd/system/agent-hub.service
    systemctl daemon-reload
    systemctl enable --now agent-hub.service

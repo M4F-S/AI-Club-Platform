@@ -468,6 +468,29 @@ git push origin main
 
 ---
 
+## 🤖 Sovereign Agent Hub (`https://ops.42berlinaiclub.de`) — Added 2026-12-19
+
+Replaced legacy Nexus (`hermes-ops-srv` & `nexus-bot.service`, retired with backup in `/root/backups/nexus-retired-20261219T092115Z`) with the unified, zero-trust multi-agent web command center (`agent-hub/`).
+
+| Item | Value |
+|------|-------|
+| **Live URL** | `https://ops.42berlinaiclub.de` (PWA; Svelte 5 SPA `< 100 KiB` gzipped JS; Tauri v2 macOS & Capacitor iOS/Android shell configs in `agent-hub/shells/`) |
+| **Health endpoint** | `https://ops.42berlinaiclub.de/api/health` → `{"status":"ok"}` |
+| **Systemd service** | `agent-hub.service` (host Python 3.12 FastAPI dual-socket on `127.0.0.1:8645` and `172.16.2.1:8645`, zero wildcard) |
+| **Deploy path** | `/opt/agent-hub` (env: `/etc/agent-hub/agent-hub.env` `0600`; DB/uploads: `/var/lib/agent-hub/`) |
+| **Initial admin creds** | Root-only file on VPS: `/root/agent-hub-initial-creds.txt` (`chmod 0600`); reset password/TOTP via `/opt/agent-hub/backend/.venv/bin/python -m app.seed_admin --username admin --reset-totp` |
+| **Connected Fleet (8/8)** | 5 Hermes v0.21.6 containers (`toy`, `old`, `coin`, `candy`, `pencil` via netns `:8642`), 2 Pure C99 daemons (`belya` on `/run/agent-mesh/belya-chat.sock`, `almaz` on `/run/agent-mesh/almaz-chat.sock`, both `0660` & `chattr +i`), and built-in `ops` (Ops Copilot v4) |
+| **Cron Center** | 4-layer collector (~110 jobs: Hermes `jobs.json`, C99 SQLite `cron_jobs`, host `systemd` timers, and `/etc/cron*` + root crontab) |
+| **Runbook & Rollback** | `agent-hub/deploy/RUNBOOK.md` and `agent-hub/deploy/cutover.sh --rollback <backup-dir>` |
+
+### Operational Pitfalls Discovered During Live Rollout
+1. **UFW + Docker Bridge:** `sophia-caddy` (`172.16.2.4`) reaches `172.16.2.1:8645` via an explicit UFW allow rule (`172.16.2.0/24 -> 172.16.2.1:8645/tcp`); port `8645` stays closed publicly.
+2. **Single-File Bind Mount in `sophia-caddy`:** `/opt/caddy/Caddyfile` is mounted `:ro` into `sophia-caddy:/etc/caddy/Caddyfile`. Always edit `/opt/caddy/Caddyfile` in-place (preserving inode) or reload via `/tmp/Caddyfile` inside `sophia-caddy`.
+3. **OpenCode Go Headers:** Requests to `https://opencode.ai/zen/go/v1/chat/completions` require a non-Python `User-Agent` (avoiding Cloudflare `1010`) and `x-opencode-session`. Active default models: `deepseek-v4.1-flash` (OpenCode Go) and `google/gemini-3.8-flash` (OpenRouter multimodal/STT).
+4. **OpenRouter Credits for Voice STT:** Voice transcription (`/api/voice/transcribe`) uses `ffmpeg` normalization + OpenRouter `google/gemini-3.8-flash`. Top up OpenRouter credits when balance reaches $0 so STT activates automatically.
+
+---
+
 ## 📞 Contact
 
 - **Mohamed Fathy:** `mohamedfathy7@hotmail.com` (admin, superadmin)

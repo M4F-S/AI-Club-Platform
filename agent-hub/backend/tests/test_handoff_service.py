@@ -582,11 +582,11 @@ async def test_synthesizer_falls_back_from_opencode_to_openrouter(tmp_path: Path
         assert len(seen_requests) == 2
         assert seen_requests[0] == (
             "https://opencode.example/v1/chat/completions",
-            "deepseek-v4-flash",
+            "deepseek-v4.1-flash",
         )
         assert seen_requests[1] == (
             "https://openrouter.example/v1/chat/completions",
-            "google/gemini-2.5-flash",
+            "google/gemini-3.8-flash",
         )
         assert Path(record.file_path).is_file()
     finally:
