@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import aiosqlite
 from pywebpush import WebPushException, webpush
@@ -96,6 +97,62 @@ def _extract_markdown_title(text: str, fallback: str) -> str:
                 return heading[:160]
         break
     return fallback[:160]
+
+
+def _read_bounded_text_file(path: Path, max_chars: int = _MAX_BODY_CHARS) -> str:
+    """Read at most `max_chars` UTF-8 characters from a file without loading unbounded blobs."""
+    with path.open("rb") as fh:
+        raw = fh.read((max_chars * 4) + 64)
+    return raw.decode("utf-8", errors="replace").strip()[:max_chars]
+
+
+def _extract_entry_failure_ts(entry: Mapping[str, Any]) -> str:
+    """Extract an optional failure/transition timestamp directly from a systemd JSON entry."""
+    for key in (
+        "state_change_ts",
+        "StateChangeTimestampMonotonic",
+        "active_enter_ts",
+        "ActiveEnterTimestampMonotonic",
+        "inactive_enter_ts",
+        "StateChangeTimestamp",
+        "ActiveEnterTimestamp",
+    ):
+        val = entry.get(key)
+        if val is None:
+            continue
+        text = str(val).strip()
+        if text and text != "0" and text.lower() not in {"n/a", "none"}:
+            return text
+    return ""
+
+
+def _parse_systemd_show_timestamps(stdout: str) -> dict[str, str]:
+    """Parse `systemctl show` blocks into `{unit: transition_timestamp_token}`."""
+    result: dict[str, str] = {}
+    for block in stdout.strip().split("\n\n"):
+        props: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            props[key.strip()] = val.strip()
+        unit = props.get("Id", "").strip()
+        if not unit:
+            continue
+        ts_token = ""
+        for prop_key in (
+            "StateChangeTimestampMonotonic",
+            "ActiveEnterTimestampMonotonic",
+            "StateChangeTimestamp",
+            "ActiveEnterTimestamp",
+        ):
+            candidate = props.get(prop_key, "").strip()
+            if candidate and candidate != "0" and candidate.lower() not in {"n/a", "none"}:
+                ts_token = candidate
+                break
+        if ts_token:
+            result[unit] = ts_token
+    return result
 
 
 def _serialize_inbox_row(row: Any) -> dict[str, Any]:
@@ -261,9 +318,13 @@ class InboxPushService:
         clean_ep = endpoint.strip()
         clean_p256dh = p256dh.strip()
         clean_auth = auth.strip()
-        if not clean_ep or not (
-            clean_ep.startswith("https://") or clean_ep.startswith("http://localhost")
-        ):
+        parsed_ep = urlparse(clean_ep)
+        ep_host = (parsed_ep.hostname or "").lower()
+        valid_ep = bool(parsed_ep.netloc and ep_host) and (
+            parsed_ep.scheme == "https"
+            or (parsed_ep.scheme == "http" and ep_host in {"localhost", "127.0.0.1"})
+        )
+        if not clean_ep or not valid_ep:
             raise ValueError("Push subscription endpoint must be an https:// URL")
         if not clean_p256dh or not clean_auth:
             raise ValueError("Push subscription keys p256dh and auth are required")
@@ -461,21 +522,31 @@ class InboxPushService:
                     file_text = ""
                     resolved_output_file: Path | None = None
                     if raw_out_path:
-                        try:
-                            if raw_out_path.startswith("/opt/data/"):
-                                rel_container = raw_out_path.removeprefix("/opt/data/").lstrip("/")
-                                candidate = (host_home_resolved / rel_container).resolve()
-                            else:
-                                candidate = Path(raw_out_path).resolve()
-                            if candidate.is_relative_to(host_home_resolved):
-                                resolved_output_file = candidate
-                                seen_output_paths.add(candidate)
+                        def _read_exec_output_file(
+                            raw_path: str = raw_out_path,
+                            home_root: Path = host_home_resolved,
+                        ) -> tuple[Path | None, str]:
+                            try:
+                                if raw_path.startswith("/opt/data/"):
+                                    rel_container = raw_path.removeprefix("/opt/data/").lstrip("/")
+                                    candidate = (home_root / rel_container).resolve()
+                                else:
+                                    candidate = Path(raw_path).resolve()
+                                if not candidate.is_relative_to(home_root):
+                                    return None, ""
                                 if candidate.is_file() and candidate.stat().st_size > 0:
-                                    file_text = candidate.read_text(
-                                        encoding="utf-8", errors="replace"
-                                    ).strip()
-                        except OSError:
-                            resolved_output_file = None
+                                    return candidate, _read_bounded_text_file(
+                                        candidate, _MAX_BODY_CHARS
+                                    )
+                                return candidate, ""
+                            except OSError:
+                                return None, ""
+
+                        resolved_output_file, file_text = await asyncio.to_thread(
+                            _read_exec_output_file
+                        )
+                        if resolved_output_file is not None:
+                            seen_output_paths.add(resolved_output_file)
 
                     combined_output = file_text or output_text
                     ts = coerce_timestamp(
@@ -569,9 +640,7 @@ class InboxPushService:
                                 # Strict Noise Filter: skip 0-byte files immediately.
                                 if st.st_size <= 0:
                                     continue
-                                text = resolved.read_text(
-                                    encoding="utf-8", errors="replace"
-                                ).strip()
+                                text = _read_bounded_text_file(resolved, _MAX_BODY_CHARS)
                                 if not text:
                                     continue
                                 rel_posix = resolved.relative_to(output_root).as_posix()
@@ -682,18 +751,41 @@ class InboxPushService:
         if not isinstance(entries, list):
             return 0
 
-        created_total = 0
+        valid_entries: list[tuple[str, Mapping[str, Any], str]] = []
+        units_needing_show: list[str] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             unit = str(entry.get("unit") or "").strip()
             if not unit:
                 continue
+            inline_ts = _extract_entry_failure_ts(entry)
+            valid_entries.append((unit, entry, inline_ts))
+            if not inline_ts:
+                units_needing_show.append(unit)
+
+        show_timestamps: dict[str, str] = {}
+        if units_needing_show:
+            show_res = await self._run_cmd(
+                [
+                    "systemctl",
+                    "show",
+                    "--property=Id,StateChangeTimestampMonotonic,ActiveEnterTimestampMonotonic,StateChangeTimestamp,ActiveEnterTimestamp",
+                    *units_needing_show,
+                ]
+            )
+            if int(show_res.get("returncode", 1)) == 0:
+                show_timestamps = _parse_systemd_show_timestamps(str(show_res.get("stdout") or ""))
+
+        created_total = 0
+        for unit, entry, inline_ts in valid_entries:
             desc = str(entry.get("description") or "").strip()
             sub = str(entry.get("sub") or "failed").strip()
             body = f"Unit {unit} is in state '{sub}'." + (f" {desc}" if desc else "")
+            ts_token = inline_ts or show_timestamps.get(unit, "")
+            dedup_key = f"systemd:failed:{unit}:{ts_token}" if ts_token else f"systemd:failed:{unit}"
             _, created = await self._insert_if_new(
-                source_dedup_key=f"systemd:failed:{unit}",
+                source_dedup_key=dedup_key,
                 source_layer="systemd",
                 owner="systemd",
                 severity="critical",

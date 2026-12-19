@@ -179,6 +179,56 @@ function isNavTab(value: string): value is NavTab {
   return VALID_NAV_TABS.has(value);
 }
 
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCronOutputText(output: CronJobOutput | null | undefined): string {
+  if (!output) return '';
+  return output.content ?? output.output ?? '';
+}
+
+export function formatCronExecutionTime(exec: Record<string, unknown>): string {
+  const raw = exec.finished_at ?? exec.completed_at ?? exec.started_at ?? exec.ran_at;
+  if (typeof raw === 'number') {
+    return formatTimestamp(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '—';
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) {
+      return formatTimestamp(numeric);
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (!Number.isNaN(parsedMs)) {
+      return formatTimestamp(parsedMs);
+    }
+    return trimmed;
+  }
+  return '—';
+}
+
+export function resolveCronExecutionSummary(exec: Record<string, unknown>): string {
+  const val = exec.summary ?? exec.output ?? exec.error ?? '';
+  return typeof val === 'string' ? val : String(val ?? '');
+}
+
+export function getCronStateClass(
+  job: Pick<CronJob, 'enabled' | 'last_status'>,
+): 'healthy' | 'unhealthy' | 'paused' {
+  if (!job.enabled) return 'paused';
+  const status = (job.last_status || '').trim().toLowerCase();
+  if (status === 'failed' || status === 'error' || status === 'timeout') {
+    return 'unhealthy';
+  }
+  return 'healthy';
+}
+
 export function parseDeepLink(
   rawUrl: string,
   baseOrigin = 'https://hub.local',
@@ -217,7 +267,12 @@ export function parseDeepLink(
   }
 
   const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-  if (pathname === '/vps' || pathname.startsWith('/vps/')) {
+  if (
+    pathname === '/vps' ||
+    pathname.startsWith('/vps/') ||
+    pathname === '/ops' ||
+    pathname.startsWith('/ops/')
+  ) {
     return { tab: 'vps' };
   }
   if (pathname === '/crons' || pathname.startsWith('/crons/')) {
@@ -229,14 +284,18 @@ export function parseDeepLink(
   if (pathname === '/settings' || pathname.startsWith('/settings/')) {
     return { tab: 'settings' };
   }
-  const agentMatch = pathname.match(/^\/agents\/([^/]+)(?:\/sessions\/([^/]+))?$/);
+  const agentMatch = pathname.match(/^\/(?:agents|chat)\/([^/]+)(?:\/sessions\/([^/]+))?$/);
   if (agentMatch) {
+    const decodedAgent = safeDecodeURIComponent(agentMatch[1]);
+    if (!decodedAgent) return null;
     const target: DeepLinkTarget = {
       tab: 'chats',
-      agentId: decodeURIComponent(agentMatch[1]),
+      agentId: decodedAgent,
     };
     if (agentMatch[2]) {
-      target.sessionId = decodeURIComponent(agentMatch[2]);
+      const decodedSession = safeDecodeURIComponent(agentMatch[2]);
+      if (!decodedSession) return null;
+      target.sessionId = decodedSession;
     }
     return target;
   }
@@ -378,14 +437,26 @@ export class OpsStore {
   pushMessage = $state<string | null>(null);
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private metricsInFlightCount = 0;
+  private inboxInFlightCount = 0;
 
   constructor(client: HubClient) {
     this.client = client;
   }
 
-  async loadVpsMetrics(hours = this.historyHours): Promise<void> {
-    this.loadingMetrics = true;
-    this.vpsError = null;
+  async loadVpsMetrics(
+    hours = this.historyHours,
+    options?: { silent?: boolean },
+  ): Promise<void> {
+    const silent = Boolean(options?.silent);
+    if (silent && this.metricsInFlightCount > 0) {
+      return;
+    }
+    this.metricsInFlightCount += 1;
+    if (!silent) {
+      this.loadingMetrics = true;
+      this.vpsError = null;
+    }
     this.historyHours = hours;
     try {
       const [snapshot, hist] = await Promise.all([
@@ -394,10 +465,16 @@ export class OpsStore {
       ]);
       this.metrics = snapshot;
       this.history = hist.points;
+      this.vpsError = null;
     } catch (err) {
-      this.vpsError = formatOpsError(err);
+      if (!silent || !this.metrics) {
+        this.vpsError = formatOpsError(err);
+      }
     } finally {
-      this.loadingMetrics = false;
+      this.metricsInFlightCount = Math.max(0, this.metricsInFlightCount - 1);
+      if (!silent) {
+        this.loadingMetrics = false;
+      }
     }
   }
 
@@ -483,7 +560,7 @@ export class OpsStore {
 
   async controlHermesJob(job: CronJob, action: CronAction): Promise<OpsActionResult> {
     if (!job.controllable || job.layer !== 'hermes') {
-      const detail = 'Only Hermes cron jobs support remote pause/resume/trigger controls.';
+      const detail = 'Only Hermes cron jobs support remote pause/resume/run controls.';
       this.cronError = detail;
       return { ok: false, detail };
     }
@@ -524,13 +601,21 @@ export class OpsStore {
     }
   }
 
-  async loadInbox(): Promise<void> {
-    this.loadingInbox = true;
-    this.inboxError = null;
+  async loadInbox(options?: { silent?: boolean }): Promise<void> {
+    const silent = Boolean(options?.silent);
+    if (silent && this.inboxInFlightCount > 0) {
+      return;
+    }
+    this.inboxInFlightCount += 1;
+    if (!silent) {
+      this.loadingInbox = true;
+      this.inboxError = null;
+    }
     try {
       const res = await this.client.getInbox({ limit: 100 });
       this.inboxItems = res.items;
       this.unreadCount = res.unread_count;
+      this.inboxError = null;
       if (
         this.selectedInboxId === null &&
         res.items.length > 0
@@ -538,9 +623,14 @@ export class OpsStore {
         this.selectedInboxId = res.items[0].id;
       }
     } catch (err) {
-      this.inboxError = formatOpsError(err);
+      if (!silent || this.inboxItems.length === 0) {
+        this.inboxError = formatOpsError(err);
+      }
     } finally {
-      this.loadingInbox = false;
+      this.inboxInFlightCount = Math.max(0, this.inboxInFlightCount - 1);
+      if (!silent) {
+        this.loadingInbox = false;
+      }
     }
   }
 
@@ -669,8 +759,8 @@ export class OpsStore {
   startPolling(intervalMs = 15_000): void {
     this.stopPolling();
     this.pollTimer = setInterval(() => {
-      void this.loadVpsMetrics(this.historyHours);
-      void this.loadInbox();
+      void this.loadVpsMetrics(this.historyHours, { silent: true });
+      void this.loadInbox({ silent: true });
     }, intervalMs);
   }
 

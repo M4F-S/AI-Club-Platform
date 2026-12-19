@@ -8,6 +8,14 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 function resolveSafeTargetUrl(rawUrl) {
   if (typeof rawUrl !== 'string') {
     return '/?tab=inbox';
@@ -33,7 +41,12 @@ function resolveSafeTargetUrl(rawUrl) {
   }
 
   const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-  if (pathname === '/vps' || pathname.startsWith('/vps/')) {
+  if (
+    pathname === '/vps' ||
+    pathname.startsWith('/vps/') ||
+    pathname === '/ops' ||
+    pathname.startsWith('/ops/')
+  ) {
     return '/?tab=vps';
   }
   if (pathname === '/crons' || pathname.startsWith('/crons/')) {
@@ -45,11 +58,19 @@ function resolveSafeTargetUrl(rawUrl) {
   if (pathname === '/settings' || pathname.startsWith('/settings/')) {
     return '/?tab=settings';
   }
-  const agentMatch = pathname.match(/^\/agents\/([^/]+)(?:\/sessions\/([^/]+))?$/);
+  const agentMatch = pathname.match(/^\/(?:agents|chat)\/([^/]+)(?:\/sessions\/([^/]+))?$/);
   if (agentMatch) {
-    const params = new URLSearchParams({ tab: 'chats', agent: decodeURIComponent(agentMatch[1]) });
+    const decodedAgent = safeDecodeURIComponent(agentMatch[1]);
+    if (!decodedAgent) {
+      return '/?tab=inbox';
+    }
+    const params = new URLSearchParams({ tab: 'chats', agent: decodedAgent });
     if (agentMatch[2]) {
-      params.set('session', decodeURIComponent(agentMatch[2]));
+      const decodedSession = safeDecodeURIComponent(agentMatch[2]);
+      if (!decodedSession) {
+        return '/?tab=inbox';
+      }
+      params.set('session', decodedSession);
     }
     return `/?${params.toString()}`;
   }

@@ -4,7 +4,7 @@ export type RuntimeType = 'hermes' | 'c99' | 'ops_copilot';
 export type ApprovalChoice = 'once' | 'session' | 'always' | 'deny';
 export type HandoffMode = 'manual' | 'auto_resume';
 export type CronLayer = 'hermes' | 'c99' | 'systemd' | 'host_cron';
-export type CronAction = 'pause' | 'resume' | 'trigger';
+export type CronAction = 'pause' | 'resume' | 'run';
 export type InboxSeverity = 'info' | 'warning' | 'critical';
 
 export type RunEventType =
@@ -362,9 +362,11 @@ export interface CronListResponse {
 export interface CronJobOutput {
   job_uid?: string;
   id?: string;
+  job_id?: string;
   layer?: CronLayer;
   owner?: string;
-  output: string;
+  content?: string;
+  output?: string;
   files?: string[];
   executions?: Array<Record<string, unknown>>;
 }

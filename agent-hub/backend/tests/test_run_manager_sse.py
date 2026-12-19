@@ -1130,3 +1130,58 @@ async def test_stream_turn_async_generator_closed_deterministically_on_early_ter
         assert [e[1] for e in events] == ["text.delta", "run.completed"]
         await asyncio.wait_for(finally_executed.wait(), timeout=1.0)
         assert len(retained_streams) == 1
+
+
+async def test_sse_empty_and_whitespace_last_event_id_ignored(tmp_path: Path) -> None:
+    """Empty or whitespace-only Last-Event-ID header must be treated as None, not HTTP 400."""
+    from app.routers.runs import _resolve_after_seq
+
+    assert _resolve_after_seq(None, "") == 0
+    assert _resolve_after_seq(None, "   ") == 0
+    assert _resolve_after_seq("   ", "  ") == 0
+    assert _resolve_after_seq("3", "   ") == 3
+
+    settings = Settings(
+        db_path=tmp_path / "hub.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+        rp_id="localhost",
+    )
+    registry = _build_fake_registry(tmp_path)
+    app = create_app(settings, agent_registry=registry)
+
+    async with _live_uvicorn(app) as base_url:
+        async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+            token = await _login_bearer(client, app.state.db)
+            headers = {"Authorization": f"Bearer {token}"}
+
+            start = await client.post(
+                "/api/agents/toy/sessions/toy-s1/runs",
+                json={"prompt": "hello"},
+                headers=headers,
+            )
+            assert start.status_code == 202
+            run_id = start.json()["run_id"]
+
+            async with client.stream(
+                "GET",
+                f"/api/runs/{run_id}/events",
+                headers={**headers, "Last-Event-ID": ""},
+            ) as resp:
+                assert resp.status_code == 200
+                events = [ev_type async for _, ev_type, _ in _iter_sse_events(resp)]
+            assert "run.completed" in events
+
+            # Also verify whitespace-only Last-Event-ID directly over ASGI transport
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as asgi_client:
+                async with asgi_client.stream(
+                    "GET",
+                    f"/api/runs/{run_id}/events",
+                    headers={**headers, "Last-Event-ID": "   "},
+                ) as resp_ws:
+                    assert resp_ws.status_code == 200
+                    events_ws = [ev_type async for _, ev_type, _ in _iter_sse_events(resp_ws)]
+                assert "run.completed" in events_ws
+

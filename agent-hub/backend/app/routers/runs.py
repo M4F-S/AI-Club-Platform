@@ -31,6 +31,8 @@ def _parse_seq_cursor(raw: str | None, label: str) -> int | None:
     if raw is None:
         return None
     cleaned = raw.strip()
+    if not cleaned:
+        return None
     if not _NON_NEG_INT_RE.fullmatch(cleaned):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

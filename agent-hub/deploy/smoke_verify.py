@@ -48,11 +48,11 @@ EXPECTED_AGENTS: tuple[str, ...] = (
 )
 EXPECTED_CRON_LAYERS: tuple[str, ...] = ("hermes", "c99", "systemd", "host_cron")
 REQUIRED_HANDOFF_HEADINGS: tuple[str, ...] = (
-    "## 1. Objective & Current Status",
-    "## 2. Key Decisions & Constraints",
-    "## 3. Completed Work & Artifacts",
-    "## 4. Open Issues & Risks",
-    "## 5. Exact Next Steps",
+    "# 1. Active Objective",
+    "# 2. Verified Completed Work & Current State",
+    "# 3. Key Decisions & Rejected Approaches",
+    "# 4. Known Pitfalls, Credentials/Paths & Open Blockers",
+    "# 5. Immediate Next Actions",
 )
 
 
@@ -230,6 +230,14 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
         )
 
         # 2. 2FA Login (password + TOTP)
+        # Over plain http:// (e.g. localhost staging/verification when AGENT_HUB_SECURE_COOKIES=true),
+        # httpx refuses to send Secure cookies, so default to native Bearer auth unless --auth-mode web.
+        requested_auth_mode = getattr(args, "auth_mode", "auto")
+        if requested_auth_mode == "auto":
+            client_type = "native" if base_url.lower().startswith("http://") else "web"
+        else:
+            client_type = requested_auth_mode
+
         totp_code = _resolve_totp_code()
         login_resp = client.post(
             "/api/auth/login",
@@ -237,7 +245,7 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
                 "username": username,
                 "password": password,
                 "totp_code": totp_code,
-                "client_type": "web",
+                "client_type": client_type,
                 "device_name": "smoke-verify",
             },
         )
@@ -248,17 +256,26 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
         login_data = login_resp.json()
         if not login_data.get("authenticated"):
             raise AssertionError(f"Login did not authenticate: {login_data}")
-        csrf_token = str(login_data.get("csrf_token") or "")
-        if not csrf_token:
-            raise AssertionError("Cookie login did not return csrf_token")
-        csrf_headers = {"X-CSRF-Token": csrf_token}
+        if client_type == "native":
+            access_token = str(login_data.get("access_token") or "")
+            if not access_token:
+                raise AssertionError("Native login did not return access_token")
+            client.headers["Authorization"] = f"Bearer {access_token}"
+            csrf_headers = {}
+            auth_detail = "native Bearer token"
+        else:
+            csrf_token = str(login_data.get("csrf_token") or "")
+            if not csrf_token:
+                raise AssertionError("Cookie login did not return csrf_token")
+            csrf_headers = {"X-CSRF-Token": csrf_token}
+            auth_detail = "web cookie + CSRF"
 
         me_resp = client.get("/api/auth/me")
         me_resp.raise_for_status()
         if me_resp.json().get("username") != username:
             raise AssertionError(f"/api/auth/me username mismatch: {me_resp.json()}")
         results.append(
-            CheckResult("auth_2fa_login", "PASS", f"Authenticated as {username} (web cookie + CSRF)")
+            CheckResult("auth_2fa_login", "PASS", f"Authenticated as {username} ({auth_detail})")
         )
 
         # 3. GET /api/agents listing all 8 agents
@@ -490,9 +507,9 @@ def run_smoke_checks(args: argparse.Namespace) -> list[CheckResult]:
                     turn_events = _parse_sse_stream(sse_resp)
 
                 event_names = [name for name, _ in turn_events]
-                if "turn.completed" not in event_names:
+                if "run.completed" not in event_names:
                     raise AssertionError(
-                        f"Live turn did not reach turn.completed (events={event_names})"
+                        f"Live turn did not reach run.completed (events={event_names})"
                     )
                 detail_resp = client.get(f"/api/agents/{target_agent}/sessions/{session_id}")
                 detail_resp.raise_for_status()
@@ -578,6 +595,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--base-url",
         default=os.environ.get("AGENT_HUB_BASE_URL", "http://127.0.0.1:8645"),
         help="Target Agent Hub base URL (default: http://127.0.0.1:8645)",
+    )
+    parser.add_argument(
+        "--auth-mode",
+        choices=("auto", "web", "native"),
+        default="auto",
+        help="Auth mode: auto (native Bearer for http://, web cookie+CSRF for https://), web, or native",
     )
     parser.add_argument(
         "--agent",

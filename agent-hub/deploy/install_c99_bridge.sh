@@ -87,6 +87,8 @@ cleanup_and_relock() {
     done
 }
 trap cleanup_and_relock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 run_cmd() {
     if [[ "$DRY_RUN" -eq 1 ]]; then

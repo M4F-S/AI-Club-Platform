@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -201,14 +201,15 @@ async def transcribe_voice(
 async def preview_upload(
     upload_id: str,
     request: Request,
+    raw: bool = Query(default=False),
     principal: Principal = Depends(require_principal),
 ) -> FileResponse:
-    """Serve safe preview thumbnail/audio/file bytes with nosniff and forced attachment on active content."""
+    """Serve safe preview thumbnail/audio/video/file bytes with nosniff and forced attachment on active content."""
     del principal
     settings: Settings = request.app.state.settings
     media: MediaService = request.app.state.media_service
     try:
-        preview = await media.get_preview(upload_id)
+        preview = await media.get_preview(upload_id, raw=raw)
     except Exception as exc:
         _raise_media_http_error(exc, settings)
 

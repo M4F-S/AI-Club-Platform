@@ -67,6 +67,13 @@ INLINE_SAFE_MIME_TYPES: frozenset[str] = frozenset(
     }
 )
 
+INLINE_SAFE_VIDEO_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "video/mp4",
+        "video/webm",
+    }
+)
+
 _TEXT_MIME_TYPES: frozenset[str] = frozenset(
     {
         "application/json",
@@ -1250,13 +1257,13 @@ class MediaService:
             "upload_id": upload_id,
         }
 
-    async def get_preview(self, upload_id: str) -> PreviewFile:
-        """Resolve a safe preview file descriptor with nosniff/inline policy."""
+    async def get_preview(self, upload_id: str, *, raw: bool = False) -> PreviewFile:
+        """Resolve a safe preview or raw media file descriptor with nosniff/inline policy."""
         clean_id = validate_upload_id(upload_id)
         async with self.db.connect() as conn:
             row = await (
                 await conn.execute(
-                    "SELECT filename, mime_type, preview_path, staging_path, raw_deleted "
+                    "SELECT filename, mime_type, kind, preview_path, staging_path, raw_deleted "
                     "FROM uploads WHERE id = ?",
                     (clean_id,),
                 )
@@ -1264,13 +1271,19 @@ class MediaService:
         if row is None:
             raise UploadNotFoundError(f"Unknown upload: {clean_id}")
 
-        candidates: list[str] = []
         preview_str = str(row["preview_path"] or "").strip()
         staging_str = str(row["staging_path"] or "").strip()
-        if preview_str:
-            candidates.append(preview_str)
-        if staging_str and int(row["raw_deleted"] or 0) == 0 and staging_str not in candidates:
-            candidates.append(staging_str)
+        raw_deleted = int(row["raw_deleted"] or 0)
+
+        candidates: list[str] = []
+        if raw:
+            if staging_str and raw_deleted == 0:
+                candidates.append(staging_str)
+        else:
+            if preview_str:
+                candidates.append(preview_str)
+            if staging_str and raw_deleted == 0 and staging_str not in candidates:
+                candidates.append(staging_str)
 
         target: Path | None = None
         for raw_p in candidates:
@@ -1283,7 +1296,12 @@ class MediaService:
             raise UploadNotFoundError(f"Preview unavailable for upload: {clean_id}")
 
         media_type = _guess_preview_mime(target, str(row["mime_type"]))
-        inline = media_type in INLINE_SAFE_MIME_TYPES
+        allowed_inline = (
+            INLINE_SAFE_MIME_TYPES | INLINE_SAFE_VIDEO_MIME_TYPES
+            if raw
+            else INLINE_SAFE_MIME_TYPES
+        )
+        inline = media_type in allowed_inline
         safe_filename = sanitize_upload_filename(str(row["filename"] or target.name))
         return PreviewFile(
             path=target,

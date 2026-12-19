@@ -336,6 +336,29 @@ def _extract_objective_title(markdown: str, source_session_id: str) -> str:
     return f"Resumed from {source_session_id[:12]}"
 
 
+def _ensure_handoff_dir(target_dir: Path, uid: int, gid: int) -> None:
+    """Create handoff directory tree with 0750 mode and agent uid:gid ownership when running as root."""
+    created_dirs: list[Path] = []
+    cur = target_dir
+    while not cur.exists():
+        created_dirs.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    is_root = os.geteuid() == 0
+    for d in reversed(created_dirs):
+        try:
+            os.chmod(d, 0o750)
+        except OSError:
+            pass
+        if is_root and uid >= 0 and gid >= 0:
+            try:
+                os.chown(d, uid, gid)
+            except OSError:
+                pass
+
+
 def _atomic_write_verified(
     target_path: Path,
     markdown_text: str,
@@ -346,7 +369,7 @@ def _atomic_write_verified(
 ) -> None:
     """Write UTF-8 handoff atomically (NamedTemporaryFile + fsync + os.replace) and verify."""
     target_dir = target_path.parent
-    target_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_handoff_dir(target_dir, uid, gid)
     payload_bytes = markdown_text.encode("utf-8")
 
     tmp_path: Path | None = None

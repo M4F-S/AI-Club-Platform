@@ -10,8 +10,12 @@
   import { renderSafeMarkdown } from '../lib/markdown';
   import type { AuthStore } from '../lib/stores/auth.svelte';
   import {
+    formatCronExecutionTime,
     formatRelativeTime,
     formatTimestamp,
+    getCronStateClass,
+    resolveCronExecutionSummary,
+    resolveCronOutputText,
     type CronLayerFilter,
     type OpsStore,
   } from '../lib/stores/ops.svelte';
@@ -47,7 +51,7 @@
   }
 
   let renderedOutputHtml = $derived.by(() => {
-    const raw = ops.activeCronOutput?.output ?? '';
+    const raw = resolveCronOutputText(ops.activeCronOutput);
     if (!raw) return '';
     return renderSafeMarkdown(raw);
   });
@@ -189,7 +193,7 @@
             <span class={`layer-tag ${job.layer}`}>{layerLabel(job.layer)}</span>
             <span class="owner-tag mono">{job.owner}</span>
             <h3 class="cron-name">{job.name}</h3>
-            <span class={`state-pill ${job.enabled ? 'healthy' : 'paused'}`}>
+            <span class={`state-pill ${getCronStateClass(job)}`}>
               {job.enabled ? job.last_status || 'active' : 'paused'}
             </span>
           </div>
@@ -234,7 +238,7 @@
                 type="button"
                 class="btn btn-sm btn-indigo"
                 disabled={ops.controllingJobId === job.id}
-                onclick={() => requestControl(job, 'trigger')}
+                onclick={() => requestControl(job, 'run')}
                 title="Trigger Hermes job immediately"
               >
                 <Play size={13} />
@@ -353,12 +357,8 @@
                   {#each ops.activeCronOutput.executions as exec, idx (idx)}
                     <div class="cron-exec-row mono">
                       <span>{String(exec.status ?? 'ok')}</span>
-                      <span>
-                        {typeof exec.ran_at === 'number'
-                          ? formatTimestamp(exec.ran_at)
-                          : String(exec.ran_at ?? '—')}
-                      </span>
-                      <span class="cron-exec-summary">{String(exec.summary ?? '')}</span>
+                      <span>{formatCronExecutionTime(exec)}</span>
+                      <span class="cron-exec-summary">{resolveCronExecutionSummary(exec)}</span>
                     </div>
                   {/each}
                 </div>

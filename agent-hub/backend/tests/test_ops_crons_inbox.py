@@ -1411,3 +1411,127 @@ async def test_internal_alerts_rejects_proxy_headers_from_loopback_and_poll_loop
     assert "[REDACTED]" in messages
 
 
+async def test_inbox_push_urlparse_bounded_read_and_systemd_repeat_failure_dedup(
+    tmp_path: Path,
+) -> None:
+    """Verify urlparse push validation, bounded async output_path read, and systemd timestamp dedup."""
+    db = Database(tmp_path / "inbox_hardening.db")
+    await db.init()
+    user_id, _, _ = await seed_admin_user(
+        db, username="admin", password="InboxHardeningPassword123!"
+    )
+    settings = Settings(
+        db_path=tmp_path / "inbox_hardening.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+    )
+
+    # Create a large output file (> 16,000 chars) referenced by Hermes executions.db
+    toy_home = tmp_path / "toy-home"
+    cron_dir = toy_home / "cron"
+    out_dir = cron_dir / "output" / "job-big"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    big_file = out_dir / "report.md"
+    big_file.write_text("# Huge Briefing\n" + ("X" * 40_000), encoding="utf-8")
+
+    exec_db = cron_dir / "executions.db"
+    conn = sqlite3.connect(exec_db)
+    try:
+        conn.execute(
+            "CREATE TABLE executions (id INTEGER PRIMARY KEY, job_id TEXT, status TEXT, output_path TEXT, finished_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO executions (id, job_id, status, output_path, finished_at) VALUES (1, 'job-big', 'completed', ?, 1766095000.0)",
+            (str(big_file),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Simulate systemd unit failing at monotonic ts 1000, staying failed at 1000, then re-failing at 2000
+    current_fail_ts = ["1000"]
+
+    async def fake_cmd(args: list[str] | tuple[str, ...]) -> dict[str, Any]:
+        if "--failed" in args:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    [
+                        {
+                            "unit": "nightly-sync.service",
+                            "load": "loaded",
+                            "active": "failed",
+                            "sub": "failed",
+                            "description": "Nightly sync",
+                        }
+                    ]
+                ),
+                "stderr": "",
+            }
+        if "show" in args:
+            return {
+                "returncode": 0,
+                "stdout": (
+                    "Id=nightly-sync.service\n"
+                    f"StateChangeTimestampMonotonic={current_fail_ts[0]}\n"
+                    f"ActiveEnterTimestampMonotonic={current_fail_ts[0]}\n"
+                ),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": "", "stderr": ""}
+
+    service = InboxPushService(
+        db=db,
+        settings=settings,
+        hermes_homes={"toy": toy_home},
+        c99_dbs={},
+        command_runner=fake_cmd,
+    )
+
+    # 1. urlparse endpoint validation: reject spoofed localhost prefix and insecure hosts
+    for bad_ep in (
+        "http://localhost.evil.com/push",
+        "http://127.0.0.1.evil.com/push",
+        "http://example.com/push",
+        "https://",
+        "javascript:alert(1)",
+    ):
+        with pytest.raises(ValueError, match="https://"):
+            await service.subscribe(user_id=user_id, endpoint=bad_ep, p256dh="k1", auth="a1")
+
+    for good_ep in (
+        "https://fcm.googleapis.com/fcm/send/abc",
+        "http://localhost:8080/push",
+        "http://127.0.0.1:9000/push",
+    ):
+        row = await service.subscribe(user_id=user_id, endpoint=good_ep, p256dh="k1", auth="a1")
+        assert row["endpoint"] == good_ep
+
+    # 2. First poll ingests bounded big output + first systemd failure (ts=1000)
+    created_1 = await service.poll_once()
+    assert created_1 == 2
+    items_1 = (await service.list_items(limit=20))["items"]
+    big_item = next(i for i in items_1 if i["source_layer"] == "hermes")
+    assert len(big_item["body"]) <= 16_000
+    assert big_item["title"] == "Huge Briefing"
+    sys_items_1 = [i for i in items_1 if i["source_layer"] == "systemd"]
+    assert len(sys_items_1) == 1
+    assert sys_items_1[0]["source_dedup_key"] == "systemd:failed:nightly-sync.service:1000"
+
+    # 3. Second poll with unchanged failure timestamp produces 0 duplicates
+    created_2 = await service.poll_once()
+    assert created_2 == 0
+
+    # 4. After recovery + new failure (ts=2000), repeat failure re-alerts cleanly!
+    current_fail_ts[0] = "2000"
+    created_3 = await service.poll_once()
+    assert created_3 == 1
+    items_3 = (await service.list_items(limit=20))["items"]
+    sys_keys = sorted(i["source_dedup_key"] for i in items_3 if i["source_layer"] == "systemd")
+    assert sys_keys == [
+        "systemd:failed:nightly-sync.service:1000",
+        "systemd:failed:nightly-sync.service:2000",
+    ]
+
+
+

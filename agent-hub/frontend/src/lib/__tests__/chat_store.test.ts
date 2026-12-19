@@ -801,13 +801,17 @@ describe('ChatStore', () => {
       filename: 'note.webm',
       mime_type: 'audio/webm',
     };
+    const mediaVid = '/api/uploads/upl_vid_1/preview?raw=1';
     const previewVid = '/api/uploads/upl_vid_1/preview';
     const previewAud = '/api/uploads/upl_aud_1/preview';
 
-    // Video/audio playback src must ALWAYS be the upload media endpoint, never an image thumbnail
-    expect(resolvePlayableMediaUrl(videoAtt, previewVid)).toBe(previewVid);
+    // Video playback src uses raw=1 media URL while poster uses preview thumbnail URL
+    expect(resolvePlayableMediaUrl(videoAtt, mediaVid)).toBe(mediaVid);
     expect(resolvePlayableMediaUrl(audioAtt, previewAud)).toBe(previewAud);
     expect(resolveVideoPosterUrl(videoAtt)).toBe('/api/uploads/upl_vid_1/thumb.jpg');
+    expect(
+      resolveVideoPosterUrl({ ...videoAtt, thumbnail_url: '', image_data_urls: [] }, previewVid),
+    ).toBe(previewVid);
     expect(resolveImagePreviewUrl(videoAtt, previewVid)).toBe('/api/uploads/upl_vid_1/thumb.jpg');
 
     // Voice note submit is gated while processingVoice=true, and succeeds once processingVoice=false

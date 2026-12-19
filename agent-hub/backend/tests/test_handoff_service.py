@@ -847,3 +847,47 @@ async def test_auto_resume_keeps_source_unarchived_if_create_session_fails(
         await service.aclose()
         await run_manager.aclose()
 
+
+def test_atomic_write_verified_chmods_and_chowns_handoff_dir_as_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When running as root under UMask=0027, created handoffs/ dir must get 0750 + agent uid:gid."""
+    import os
+    import stat
+
+    from app.services.handoff import _atomic_write_verified
+
+    agent_home = tmp_path / "toy-home"
+    agent_home.mkdir()
+    handoffs_dir = agent_home / "handoffs"
+    target_file = handoffs_dir / "HANDOFF_test.md"
+    expected_sha = hashlib.sha256(VALID_HANDOFF_MARKDOWN.encode("utf-8")).hexdigest()
+
+    chown_calls: list[tuple[Path, int, int]] = []
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        os,
+        "chown",
+        lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+    )
+
+    _atomic_write_verified(
+        target_file,
+        VALID_HANDOFF_MARKDOWN,
+        expected_sha,
+        uid=10000,
+        gid=10000,
+    )
+
+    assert handoffs_dir.is_dir()
+    assert stat.S_IMODE(handoffs_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(target_file.stat().st_mode) == 0o640
+
+    # Both the created handoffs directory and the written file must be chowned to agent uid:gid
+    assert (handoffs_dir, 10000, 10000) in chown_calls
+    file_chowns = [c for c in chown_calls if c[0].parent == handoffs_dir]
+    assert len(file_chowns) == 1
+    assert file_chowns[0][1:] == (10000, 10000)
+
+

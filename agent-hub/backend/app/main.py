@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import FileResponse
 from starlette.datastructures import MutableHeaders
+from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.adapters.base import AgentAdapter
@@ -186,6 +187,22 @@ def create_app(
     application.state.cron_collector = crons
     application.state.inbox_push_service = inbox_push
 
+    if cfg.allowed_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(cfg.allowed_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-CSRF-Token",
+                "Upload-Offset",
+                "Last-Event-ID",
+                "Idempotency-Key",
+            ],
+            expose_headers=["Upload-Offset", "Retry-After"],
+        )
     application.add_middleware(SecurityHeadersMiddleware)
     application.include_router(auth_router)
     application.include_router(agents_router)

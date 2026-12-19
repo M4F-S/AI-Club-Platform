@@ -339,6 +339,30 @@ describe('HubClient auth headers & SSE replay', () => {
     expect(seenHeaders[3].csrf).toBeNull();
   });
 
+  it('clears csrfToken and native tokenStore in logout() finally even when backend returns 401 and builds raw video URLs', async () => {
+    const failingFetch = vi.fn(async () => new Response('Unauthorized', { status: 401 }));
+    const platform = createPlatformAdapter('tauri');
+    await platform.tokenStore.setToken('stale-native-token');
+
+    const client = new HubClient({
+      baseUrl: 'https://hub.example',
+      platform,
+      fetchImpl: failingFetch as unknown as typeof fetch,
+    });
+    client.setCsrfToken('stale-csrf');
+
+    expect(client.getUploadPreviewUrl('abc123')).toBe(
+      'https://hub.example/api/uploads/abc123/preview',
+    );
+    expect(client.getUploadMediaUrl('abc123')).toBe(
+      'https://hub.example/api/uploads/abc123/preview?raw=1',
+    );
+
+    await expect(client.logout()).rejects.toThrow();
+    expect(client.getCsrfToken()).toBeNull();
+    expect(await platform.tokenStore.getToken()).toBeNull();
+  });
+
   it('reconnects SSE with Last-Event-ID and after_seq until terminal event', async () => {
     const encoder = new TextEncoder();
     const requestLog: Array<{ url: string; lastEventId: string | null }> = [];

@@ -1012,3 +1012,235 @@ def test_install_c99_bridge_clean_build_and_rejects_asan_binary(tmp_path: Path) 
     assert not any("chattr -i" in line for line in calls)
     assert belya_target.read_text(encoding="utf-8") == "old belya\n"
 
+
+async def test_cors_middleware_enabled_only_for_allowed_origins(tmp_path: Path) -> None:
+    # 1. Default empty allowed_origins -> no CORS headers emitted
+    cfg_no_cors = Settings(
+        db_path=tmp_path / "no_cors.db",
+        upload_dir=tmp_path / "uploads_no_cors",
+        static_dir=None,
+        secure_cookies=False,
+        allowed_origins=(),
+    )
+    app_no_cors = create_app(cfg_no_cors)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_no_cors), base_url="http://testserver"
+    ) as client:
+        resp = await client.get("/api/health", headers={"Origin": "tauri://localhost"})
+        assert resp.status_code == 200
+        assert "access-control-allow-origin" not in resp.headers
+
+    # 2. Configured allowed_origins -> preflight + exposed headers + allow_credentials=False
+    cfg_cors = Settings(
+        db_path=tmp_path / "cors.db",
+        upload_dir=tmp_path / "uploads_cors",
+        static_dir=None,
+        secure_cookies=False,
+        allowed_origins=("tauri://localhost", "capacitor://localhost"),
+    )
+    app_cors = create_app(cfg_cors)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_cors), base_url="http://testserver"
+    ) as client:
+        preflight = await client.options(
+            "/api/uploads/init",
+            headers={
+                "Origin": "tauri://localhost",
+                "Access-Control-Request-Method": "PATCH",
+                "Access-Control-Request-Headers": (
+                    "Authorization, Content-Type, X-CSRF-Token, Upload-Offset, Last-Event-ID, Idempotency-Key"
+                ),
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "tauri://localhost"
+        assert "access-control-allow-credentials" not in preflight.headers
+        allow_methods = preflight.headers.get("access-control-allow-methods", "")
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            assert method in allow_methods
+        allow_headers = preflight.headers.get("access-control-allow-headers", "").lower()
+        for hdr in (
+            "authorization",
+            "content-type",
+            "x-csrf-token",
+            "upload-offset",
+            "last-event-id",
+            "idempotency-key",
+        ):
+            assert hdr in allow_headers
+
+        allowed_get = await client.get(
+            "/api/health", headers={"Origin": "capacitor://localhost"}
+        )
+        assert allowed_get.status_code == 200
+        assert allowed_get.headers.get("access-control-allow-origin") == "capacitor://localhost"
+        expose = allowed_get.headers.get("access-control-expose-headers", "")
+        assert "Upload-Offset" in expose
+        assert "Retry-After" in expose
+        assert allowed_get.headers.get("content-security-policy") == STRICT_CSP
+
+        disallowed = await client.get(
+            "/api/health", headers={"Origin": "https://evil.example"}
+        )
+        assert disallowed.status_code == 200
+        assert "access-control-allow-origin" not in disallowed.headers
+
+
+async def test_smoke_verify_secure_cookies_full_turn_and_handoff(
+    tmp_path: Path,
+) -> None:
+    """Verify smoke_verify.py passes without --skip-handoff (and with --full-turn) under secure_cookies=True."""
+    import os
+    import subprocess
+    import sys
+
+    from app.adapters.registry import build_agent_registry
+    from app.db import Database
+    from app.seed_admin import seed_admin_user
+    from app.services.cron_collector import CronCollector
+    from app.services.handoff import HandoffService
+    from app.services.inbox_push import InboxPushService
+    from app.services.media import MediaService
+    from app.services.run_manager import RunManager
+    from app.services.vps_metrics import VpsMetricsService
+
+    db_path = tmp_path / "hub.db"
+    upload_dir = tmp_path / "uploads"
+    repo_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    smoke_script = Path(__file__).resolve().parents[2] / "deploy" / "smoke_verify.py"
+
+    db = Database(db_path)
+    _, totp_secret, _ = await seed_admin_user(
+        db,
+        username="admin",
+        password="SmokeTestPassword123!",
+    )
+
+    cfg = Settings(
+        db_path=db_path,
+        upload_dir=upload_dir,
+        static_dir=repo_dist,
+        bind_hosts=("127.0.0.1",),
+        bind_port=0,
+        secure_cookies=True,
+    )
+
+    async def _empty_cmd(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"returncode": 1, "stdout": "", "stderr": ""}
+
+    async def _fake_ops_llm(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {
+            "choices": [{"message": {"role": "assistant", "content": "SMOKE_OK"}}],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 8},
+        }
+
+    valid_5_section_handoff = (
+        "# 1. Active Objective\n"
+        "- Complete end-to-end smoke verification under secure_cookies=True.\n\n"
+        "# 2. Verified Completed Work & Current State\n"
+        "- Authenticated over http://127.0.0.1 with native Bearer token.\n\n"
+        "# 3. Key Decisions & Rejected Approaches\n"
+        "- Used native Bearer auth on plain HTTP while preserving web cookie+CSRF on HTTPS.\n\n"
+        "# 4. Known Pitfalls, Credentials/Paths & Open Blockers\n"
+        "- No open blockers; secrets scrubbed cleanly.\n\n"
+        "# 5. Immediate Next Actions\n"
+        "- Proceed with readiness confirmation in the resumed child session.\n"
+    )
+
+    async def _fake_synthesizer(_messages: list[dict[str, str]]) -> str:
+        return valid_5_section_handoff
+
+    vps_metrics = VpsMetricsService(
+        db,
+        cfg,
+        docker_inspector=lambda: [],
+        command_runner=_empty_cmd,
+    )
+    cron_collector = CronCollector(settings=cfg, command_runner=_empty_cmd)
+    inbox_push = InboxPushService(db, cfg)
+    registry = build_agent_registry(
+        db,
+        cfg,
+        metrics_provider=vps_metrics,
+        cron_provider=cron_collector,
+        inbox_provider=inbox_push,
+        pid_resolver=lambda _name: 0,
+        socket_dir=tmp_path / "socks",
+        host_homes={"ops": tmp_path / "ops-home"},
+        ops_kwargs={"llm_client": _fake_ops_llm},
+    )
+    cron_collector.bind_registry(registry)
+    inbox_push.bind_registry(registry)
+    media_service = MediaService(db, registry, cfg)
+    run_manager = RunManager(db, registry, cfg)
+    handoff_service = HandoffService(
+        db,
+        registry,
+        run_manager,
+        cfg,
+        synthesizer=_fake_synthesizer,
+    )
+
+    app = create_app(
+        cfg,
+        agent_registry=registry,
+        media_service=media_service,
+        handoff_service=handoff_service,
+        vps_metrics_service=vps_metrics,
+        cron_collector=cron_collector,
+        inbox_push_service=inbox_push,
+    )
+    # Bind the app's run_manager to handoff_service so Button 2 auto-resume streams on the same manager
+    handoff_service.run_manager = app.state.run_manager
+
+    sockets = create_bind_sockets(cfg.bind_hosts, cfg.bind_port)
+    port = sockets[0].getsockname()[1]
+    config = build_uvicorn_config(app, cfg, log_level="warning")
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    serve_task = asyncio.create_task(server.serve(sockets=sockets))
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+
+        env = {
+            **os.environ,
+            "AGENT_HUB_USERNAME": "admin",
+            "AGENT_HUB_PASSWORD": "SmokeTestPassword123!",
+            "AGENT_HUB_TOTP_SECRET": totp_secret,
+        }
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                str(smoke_script),
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--agent",
+                "ops",
+                "--skip-stt",
+                "--full-turn",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        assert "[PASS] auth_2fa_login:" in proc.stdout
+        assert "native Bearer token" in proc.stdout
+        assert "[PASS] live_turn_and_usage:" in proc.stdout
+        assert "[PASS] button1_create_handoff:" in proc.stdout
+        assert "verified 5 sections" in proc.stdout
+        assert "[PASS] button2_handoff_auto_resume:" in proc.stdout
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5.0)
+        close_sockets(sockets)
+        await run_manager.aclose()
+
+

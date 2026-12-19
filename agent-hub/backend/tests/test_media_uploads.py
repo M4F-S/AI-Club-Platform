@@ -1137,3 +1137,140 @@ async def test_quota_reaper_skips_active_processing_rows_until_ttl(tmp_path: Pat
         assert row["raw_deleted"] == 1
     finally:
         await media.aclose()
+
+
+async def test_video_preview_raw_streaming_and_deleted_fallback(tmp_path: Path) -> None:
+    """GET /preview serves JPEG poster; /preview?raw=1 streams inline mp4/webm while keeping HTML attachment."""
+    settings = Settings(
+        db_path=tmp_path / "video_raw.db",
+        upload_dir=tmp_path / "uploads",
+        secure_cookies=False,
+    )
+    db = Database(settings.db_path)
+    await db.init()
+    await seed_admin_user(db, username=ADMIN_USER, password=ADMIN_PASSWORD, totp_secret=ADMIN_TOTP_SECRET)
+
+    toy_home = tmp_path / "toy-home"
+    toy_home.mkdir()
+    toy_adapter = _FakeMediaAdapter(
+        AgentSpec(
+            id="toy",
+            name="Toy",
+            role="Main",
+            runtime_type="hermes",
+            host_home=toy_home,
+            container_mount="/opt/data",
+        ),
+        is_hermes=True,
+    )
+    registry = {"toy": toy_adapter}
+
+    async def _fake_ffmpeg(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        out_arg = str(argv[-1])
+        if "%02d" in out_arg:
+            frame = Path(out_arg.replace("%02d", "01"))
+            frame.parent.mkdir(parents=True, exist_ok=True)
+            frame.write_bytes(b"\xff\xd8\xff\xe0FAKE_JPEG_POSTER\xff\xd9")
+            return 0, b"", b""
+        out_path = Path(out_arg)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00FAKE_AUDIO")
+        return 0, b"", b""
+
+    async def _fake_ffprobe(_argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        return 0, b"5.0\n", b""
+
+    media = MediaService(
+        db,
+        registry,
+        settings,
+        ffmpeg_runner=_fake_ffmpeg,
+        ffprobe_runner=_fake_ffprobe,
+    )
+    app = create_app(settings, agent_registry=registry, media_service=media)
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            login = await client.post(
+                "/api/auth/login",
+                json={
+                    "username": ADMIN_USER,
+                    "password": ADMIN_PASSWORD,
+                    "totp_code": pyotp.TOTP(ADMIN_TOTP_SECRET).now(),
+                    "client_type": "web",
+                },
+            )
+            assert login.status_code == 200
+            csrf = {"X-CSRF-Token": login.json()["csrf_token"]}
+
+            async def _upload(filename: str, mime: str, data: bytes) -> str:
+                init = await client.post(
+                    "/api/uploads/init",
+                    json={
+                        "agent_id": "toy",
+                        "filename": filename,
+                        "mime_type": mime,
+                        "size_bytes": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                    },
+                    headers=csrf,
+                )
+                assert init.status_code == 200
+                uid = str(init.json()["upload_id"])
+                patch = await client.patch(
+                    f"/api/uploads/{uid}",
+                    content=data,
+                    headers={**csrf, "Upload-Offset": "0"},
+                )
+                assert patch.status_code == 200
+                done = await client.post(f"/api/uploads/{uid}/complete", headers=csrf)
+                assert done.status_code == 200
+                return uid
+
+            mp4_bytes = b"\x00\x00\x00\x18ftypmp42FAKE_MP4_STREAM_PAYLOAD"
+            mp4_id = await _upload("demo.mp4", "video/mp4", mp4_bytes)
+
+            # Default /preview returns JPEG poster thumbnail
+            poster_resp = await client.get(f"/api/uploads/{mp4_id}/preview")
+            assert poster_resp.status_code == 200
+            assert poster_resp.headers["content-type"].startswith("image/jpeg")
+            assert poster_resp.headers["x-content-type-options"] == "nosniff"
+            assert "attachment" not in poster_resp.headers.get("content-disposition", "").lower()
+            assert poster_resp.content.startswith(b"\xff\xd8\xff")
+
+            # /preview?raw=1 returns inline playable video/mp4
+            raw_mp4 = await client.get(f"/api/uploads/{mp4_id}/preview?raw=1")
+            assert raw_mp4.status_code == 200
+            assert raw_mp4.headers["content-type"].startswith("video/mp4")
+            assert raw_mp4.headers["x-content-type-options"] == "nosniff"
+            assert "attachment" not in raw_mp4.headers.get("content-disposition", "").lower()
+            assert raw_mp4.content == mp4_bytes
+
+            # Also verify video/webm inline streaming
+            webm_bytes = b"\x1a\x45\xdf\xa3FAKE_WEBM_STREAM_PAYLOAD"
+            webm_id = await _upload("clip.webm", "video/webm", webm_bytes)
+            raw_webm = await client.get(f"/api/uploads/{webm_id}/preview?raw=1")
+            assert raw_webm.status_code == 200
+            assert raw_webm.headers["content-type"].startswith("video/webm")
+            assert "attachment" not in raw_webm.headers.get("content-disposition", "").lower()
+            assert raw_webm.content == webm_bytes
+
+            # Active HTML with ?raw=1 MUST still force Content-Disposition: attachment
+            html_id = await _upload("evil.html", "text/html", b"<script>alert(1)</script>")
+            raw_html = await client.get(f"/api/uploads/{html_id}/preview?raw=1")
+            assert raw_html.status_code == 200
+            assert "attachment" in raw_html.headers.get("content-disposition", "").lower()
+            assert raw_html.headers["x-content-type-options"] == "nosniff"
+
+            # Once raw_deleted=1, /preview?raw=1 returns 404 while /preview poster still works
+            async with db.connect() as conn:
+                await conn.execute("UPDATE uploads SET raw_deleted = 1 WHERE id = ?", (mp4_id,))
+                await conn.commit()
+            raw_gone = await client.get(f"/api/uploads/{mp4_id}/preview?raw=1")
+            assert raw_gone.status_code == 404
+            poster_still = await client.get(f"/api/uploads/{mp4_id}/preview")
+            assert poster_still.status_code == 200
+            assert poster_still.headers["content-type"].startswith("image/jpeg")
+

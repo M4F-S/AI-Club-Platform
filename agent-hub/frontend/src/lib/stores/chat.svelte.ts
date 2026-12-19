@@ -93,10 +93,13 @@ export function resolveImagePreviewUrl(att: AttachmentRef, uploadPreviewUrl: str
   return uploadPreviewUrl;
 }
 
-export function resolveVideoPosterUrl(att: AttachmentRef): string | undefined {
+export function resolveVideoPosterUrl(
+  att: AttachmentRef,
+  fallbackPreviewUrl?: string,
+): string | undefined {
   if (att.thumbnail_url) return att.thumbnail_url;
   if (att.image_data_urls && att.image_data_urls.length > 0) return att.image_data_urls[0];
-  return undefined;
+  return fallbackPreviewUrl;
 }
 
 export function resolvePlayableMediaUrl(_att: AttachmentRef, uploadPreviewUrl: string): string {

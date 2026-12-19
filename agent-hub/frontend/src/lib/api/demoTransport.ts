@@ -1051,10 +1051,13 @@ export class DemoTransport {
       job_uid: job.id,
       layer: job.layer,
       owner: job.owner,
-      output: `[Demo Output] ${job.name}\n${job.last_output_preview}`,
+      job_id: job.raw_job_id,
+      content: `[Demo Output] ${job.name}\n${job.last_output_preview}`,
+      files: [],
       executions: [
         {
-          ran_at: job.last_run_at,
+          started_at: job.last_run_at ? job.last_run_at - 4 : null,
+          finished_at: job.last_run_at,
           status: job.last_status,
           summary: job.last_output_preview,
         },
@@ -1072,7 +1075,7 @@ export class DemoTransport {
     if (job) {
       if (action === 'pause') job.enabled = false;
       if (action === 'resume') job.enabled = true;
-      if (action === 'trigger') job.last_run_at = Math.floor(Date.now() / 1000);
+      if (action === 'run') job.last_run_at = Math.floor(Date.now() / 1000);
     }
     return { ok: true, agent_id: agentId, job_id: jobId, action };
   }

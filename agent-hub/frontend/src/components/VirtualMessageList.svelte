@@ -130,8 +130,12 @@
     }
   }
 
-  function getUploadMediaUrl(att: AttachmentRef): string {
+  function getUploadPreviewUrl(att: AttachmentRef): string {
     return client.getUploadPreviewUrl(att.upload_id);
+  }
+
+  function getUploadMediaUrl(att: AttachmentRef): string {
+    return client.getUploadMediaUrl(att.upload_id);
   }
 
   /**
@@ -305,11 +309,12 @@
               {#if msg.attachments.length > 0}
                 <div class="message-attachments">
                   {#each msg.attachments as att (att.upload_id)}
-                    {@const uploadUrl = getUploadMediaUrl(att)}
+                    {@const previewUrl = getUploadPreviewUrl(att)}
+                    {@const mediaUrl = getUploadMediaUrl(att)}
                     <div class="media-card">
                       {#if att.kind === 'image' || att.mime_type.startsWith('image/')}
                         <img
-                          src={resolveImagePreviewUrl(att, uploadUrl)}
+                          src={resolveImagePreviewUrl(att, previewUrl)}
                           alt={att.filename}
                           loading="lazy"
                         />
@@ -318,14 +323,14 @@
                         <video
                           controls
                           preload="metadata"
-                          src={resolvePlayableMediaUrl(att, uploadUrl)}
-                          poster={resolveVideoPosterUrl(att)}
+                          src={resolvePlayableMediaUrl(att, mediaUrl)}
+                          poster={resolveVideoPosterUrl(att, previewUrl)}
                         ></video>
                       {:else if att.kind === 'audio' || att.mime_type.startsWith('audio/')}
                         <audio
                           controls
                           preload="metadata"
-                          src={resolvePlayableMediaUrl(att, uploadUrl)}
+                          src={resolvePlayableMediaUrl(att, previewUrl)}
                         ></audio>
                       {:else}
                         <div

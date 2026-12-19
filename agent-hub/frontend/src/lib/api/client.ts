@@ -210,12 +210,14 @@ export class HubClient {
   }
 
   async logout(): Promise<{ ok: boolean }> {
-    const res = this.demoMode
-      ? { ok: true }
-      : await this.requestJson<{ ok: boolean }>('POST', '/api/auth/logout');
-    this.csrfToken = null;
-    await this.platform.tokenStore.clearToken();
-    return res;
+    try {
+      return this.demoMode
+        ? { ok: true }
+        : await this.requestJson<{ ok: boolean }>('POST', '/api/auth/logout');
+    } finally {
+      this.csrfToken = null;
+      await this.platform.tokenStore.clearToken();
+    }
   }
 
   async me(): Promise<MeResponse> {
@@ -464,6 +466,10 @@ export class HubClient {
 
   getUploadPreviewUrl(uploadId: string): string {
     return `${this.baseUrl}/api/uploads/${encodeURIComponent(uploadId)}/preview`;
+  }
+
+  getUploadMediaUrl(uploadId: string): string {
+    return `${this.baseUrl}/api/uploads/${encodeURIComponent(uploadId)}/preview?raw=1`;
   }
 
   // ── Handoffs (Manual + 4-Phase Auto-Resume SSE) ────────────────────────────

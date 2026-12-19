@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Check, Mic, Paperclip, RotateCcw, Send, Square, Trash2, X } from 'lucide-svelte';
+  import { untrack } from 'svelte';
   import type { HubClient } from '../lib/api/client';
   import type { AttachmentRef } from '../lib/api/types';
   import { getPlatform, type AudioRecordingHandle } from '../lib/platform';
@@ -64,6 +65,20 @@
     }),
   );
 
+  let lastAgentId: string | null | undefined = undefined;
+  $effect(() => {
+    const currentAgent = agentId;
+    if (lastAgentId !== undefined && lastAgentId !== currentAgent) {
+      untrack(() => {
+        for (const item of uploads) {
+          item.abortController?.abort();
+        }
+        uploads = [];
+      });
+    }
+    lastAgentId = currentAgent;
+  });
+
   $effect(() => {
     return () => {
       if (recordTimer) {
@@ -98,7 +113,8 @@
   }
 
   async function uploadBlob(blob: Blob, filename: string): Promise<AttachmentRef | null> {
-    if (!agentId) return null;
+    const targetAgentId = agentId;
+    if (!targetAgentId) return null;
     const localId = `upl-local-${localUploadSeq++}`;
     const controller = new AbortController();
 
@@ -115,15 +131,20 @@
     ];
 
     try {
-      const attachment = await client.uploadFileChunked(agentId, blob, filename, {
+      const attachment = await client.uploadFileChunked(targetAgentId, blob, filename, {
         mimeType: blob.type || undefined,
         signal: controller.signal,
         onProgress: (p) => {
+          if (controller.signal.aborted || agentId !== targetAgentId) return;
           uploads = uploads.map((u) =>
             u.localId === localId ? { ...u, progress: p.percent } : u,
           );
         },
       });
+      if (controller.signal.aborted || agentId !== targetAgentId) {
+        uploads = uploads.filter((u) => u.localId !== localId);
+        return null;
+      }
       uploads = uploads.map((u) =>
         u.localId === localId
           ? { ...u, progress: 100, status: 'ready', attachment, abortController: undefined }
@@ -131,7 +152,7 @@
       );
       return attachment;
     } catch (err) {
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || agentId !== targetAgentId) {
         uploads = uploads.filter((u) => u.localId !== localId);
         return null;
       }

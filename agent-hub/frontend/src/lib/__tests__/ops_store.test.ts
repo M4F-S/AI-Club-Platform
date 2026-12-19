@@ -17,8 +17,12 @@ import {
   OpsStore,
   buildSparklinePath,
   computeGaugeTier,
+  formatCronExecutionTime,
+  getCronStateClass,
   parseDeepLink,
   parseNavTabFromUrl,
+  resolveCronExecutionSummary,
+  resolveCronOutputText,
   resolveRestartableAgentId,
 } from '../stores/ops.svelte';
 
@@ -229,7 +233,7 @@ describe('OpsStore & Telemetry Helpers', () => {
     expect(store.filteredCrons.map((j) => j.id)).toEqual(['hermes:coin:market-pulse']);
   });
 
-  it('updates Hermes cron state on pause, resume, and trigger and blocks non-controllable jobs', async () => {
+  it('updates Hermes cron state on pause, resume, and run and blocks non-controllable jobs', async () => {
     const client = new HubClient({ demoMode: true });
     vi.spyOn(client, 'getCrons').mockResolvedValue(makeCronResponse());
     const controlSpy = vi
@@ -253,11 +257,12 @@ describe('OpsStore & Telemetry Helpers', () => {
     expect(store.crons.find((j) => j.id === toyJob.id)?.enabled).toBe(true);
 
     const beforeRunAt = store.crons.find((j) => j.id === toyJob.id)?.last_run_at ?? 0;
-    const triggerRes = await store.controlHermesJob(
+    const runRes = await store.controlHermesJob(
       store.crons.find((j) => j.id === toyJob.id)!,
-      'trigger',
+      'run',
     );
-    expect(triggerRes.ok).toBe(true);
+    expect(runRes.ok).toBe(true);
+    expect(controlSpy).toHaveBeenCalledWith('toy', 'morning-briefing', 'run');
     const updatedJob = store.crons.find((j) => j.id === toyJob.id)!;
     expect((updatedJob.last_run_at ?? 0) >= beforeRunAt).toBe(true);
 
@@ -266,6 +271,67 @@ describe('OpsStore & Telemetry Helpers', () => {
     const blockedRes = await store.controlHermesJob(systemdJob, 'pause');
     expect(blockedRes.ok).toBe(false);
     expect(controlSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('normalizes CronJobOutput content/output, execution timestamps/summaries, and failed state pills', async () => {
+    const client = new HubClient({ demoMode: true });
+    const demoOut = await client.getCronOutput('hermes:toy:nightly-health');
+    expect(demoOut.content).toContain('Nightly Fleet Health Briefing');
+    expect(demoOut.executions?.[0]?.finished_at).toBeTypeOf('number');
+
+    expect(resolveCronOutputText({ content: 'from backend' })).toBe('from backend');
+    expect(resolveCronOutputText({ output: 'legacy field' })).toBe('legacy field');
+    expect(resolveCronOutputText(null)).toBe('');
+
+    expect(formatCronExecutionTime({ finished_at: 1_766_095_200 })).not.toBe('—');
+    expect(formatCronExecutionTime({ started_at: 1_766_095_100 })).not.toBe('—');
+    expect(formatCronExecutionTime({ ran_at: 1_766_095_000 })).not.toBe('—');
+    expect(formatCronExecutionTime({})).toBe('—');
+
+    expect(resolveCronExecutionSummary({ summary: 'sum' })).toBe('sum');
+    expect(resolveCronExecutionSummary({ output: 'out' })).toBe('out');
+    expect(resolveCronExecutionSummary({ error: 'boom' })).toBe('boom');
+    expect(resolveCronExecutionSummary({})).toBe('');
+
+    expect(getCronStateClass({ enabled: true, last_status: 'ok' })).toBe('healthy');
+    expect(getCronStateClass({ enabled: true, last_status: 'failed' })).toBe('unhealthy');
+    expect(getCronStateClass({ enabled: true, last_status: 'error' })).toBe('unhealthy');
+    expect(getCronStateClass({ enabled: true, last_status: 'timeout' })).toBe('unhealthy');
+    expect(getCronStateClass({ enabled: false, last_status: 'failed' })).toBe('paused');
+  });
+
+  it('guards 15s silent polling against loading flicker and overlapping in-flight requests', async () => {
+    const client = new HubClient({ demoMode: true });
+    let resolveMetrics!: (v: VpsMetricsSnapshot) => void;
+    const metricsSpy = vi.spyOn(client, 'getVpsMetrics').mockImplementation(
+      () => new Promise<VpsMetricsSnapshot>((resolve) => { resolveMetrics = resolve; }),
+    );
+    vi.spyOn(client, 'getVpsMetricsHistory').mockResolvedValue({ hours: 24, points: [] });
+
+    let resolveInbox!: (v: InboxListResponse) => void;
+    const inboxSpy = vi.spyOn(client, 'getInbox').mockImplementation(
+      () => new Promise<InboxListResponse>((resolve) => { resolveInbox = resolve; }),
+    );
+
+    const store = new OpsStore(client);
+    const p1 = store.loadVpsMetrics(24, { silent: true });
+    const p2 = store.loadVpsMetrics(24, { silent: true }); // skipped while in-flight
+    expect(store.loadingMetrics).toBe(false);
+    expect(metricsSpy).toHaveBeenCalledTimes(1);
+
+    const i1 = store.loadInbox({ silent: true });
+    const i2 = store.loadInbox({ silent: true }); // skipped while in-flight
+    expect(store.loadingInbox).toBe(false);
+    expect(inboxSpy).toHaveBeenCalledTimes(1);
+
+    resolveMetrics(makeSnapshot());
+    resolveInbox({ items: makeInboxItems(), unread_count: 2 });
+    await Promise.all([p1, p2, i1, i2]);
+
+    expect(store.metrics?.cpu_pct).toBe(42.5);
+    expect(store.unreadCount).toBe(2);
+    expect(store.loadingMetrics).toBe(false);
+    expect(store.loadingInbox).toBe(false);
   });
 
   it('flags stepUpRequired when cron control or agent restart receives 403 step-up MFA error', async () => {
@@ -390,12 +456,20 @@ describe('OpsStore & Telemetry Helpers', () => {
     expect(parseNavTabFromUrl('')).toBeNull();
   });
 
-  it('parses path-based and query deep links while rejecting backslash and cross-origin URLs', () => {
+  it('parses path-based and query deep links while rejecting backslash, malformed percent, and cross-origin URLs', () => {
     expect(parseDeepLink('/vps')).toEqual({ tab: 'vps' });
+    expect(parseDeepLink('/ops')).toEqual({ tab: 'vps' });
+    expect(parseDeepLink('/ops/metrics')).toEqual({ tab: 'vps' });
     expect(parseDeepLink('/crons')).toEqual({ tab: 'crons' });
     expect(parseDeepLink('/inbox')).toEqual({ tab: 'inbox' });
     expect(parseDeepLink('/settings')).toEqual({ tab: 'settings' });
     expect(parseDeepLink('/agents/toy')).toEqual({ tab: 'chats', agentId: 'toy' });
+    expect(parseDeepLink('/chat/belya')).toEqual({ tab: 'chats', agentId: 'belya' });
+    expect(parseDeepLink('/chat/belya/sessions/sess-9')).toEqual({
+      tab: 'chats',
+      agentId: 'belya',
+      sessionId: 'sess-9',
+    });
     expect(parseDeepLink('/agents/toy/sessions/demo-toy-ops-1')).toEqual({
       tab: 'chats',
       agentId: 'toy',
@@ -407,6 +481,11 @@ describe('OpsStore & Telemetry Helpers', () => {
       sessionId: 'sess-42',
     });
 
+    // Malformed percent encoding must never throw URIError
+    expect(parseDeepLink('/agents/%E0%A4%A')).toBeNull();
+    expect(parseDeepLink('/chat/%ZZ')).toBeNull();
+    expect(parseDeepLink('/agents/toy/sessions/%E0%A4%A')).toBeNull();
+
     // Reject backslash bypasses, protocol-relative URLs, external origins, and dangerous schemes
     expect(parseDeepLink('/\\evil.com')).toBeNull();
     expect(parseDeepLink('/\\evil.com/vps')).toBeNull();
@@ -417,7 +496,7 @@ describe('OpsStore & Telemetry Helpers', () => {
     expect(parseNavTabFromUrl('//evil.com/vps')).toBeNull();
   });
 
-  it('validates Service Worker resolveSafeTargetUrl rejects backslash/origin bypasses and maps deep links', () => {
+  it('validates Service Worker resolveSafeTargetUrl rejects backslash/origin/malformed-percent bypasses and maps deep links', () => {
     const swPath = resolve(process.cwd(), 'public/sw.js');
     const swSource = readFileSync(swPath, 'utf8');
     const fakeSelf = {
@@ -433,21 +512,29 @@ describe('OpsStore & Telemetry Helpers', () => {
     ) => (rawUrl: unknown) => string;
     const resolveSafeTargetUrl = runSw(fakeSelf);
 
-    // Backslash & cross-origin escape vectors must fall back to /?tab=inbox
+    // Backslash, malformed percent & cross-origin escape vectors must fall back to /?tab=inbox
     expect(resolveSafeTargetUrl('/\\evil.com')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('/\\evil.com/vps')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('//evil.com/inbox')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('https://evil.com/?tab=inbox')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('javascript:alert(1)')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('/agents/%E0%A4%A')).toBe('/?tab=inbox');
+    expect(resolveSafeTargetUrl('/chat/%ZZ')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('')).toBe('/?tab=inbox');
 
     // Valid path-based and query-based deep links map cleanly to SPA targets
     expect(resolveSafeTargetUrl('/?tab=inbox')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('/vps')).toBe('/?tab=vps');
+    expect(resolveSafeTargetUrl('/ops')).toBe('/?tab=vps');
+    expect(resolveSafeTargetUrl('/ops/metrics')).toBe('/?tab=vps');
     expect(resolveSafeTargetUrl('/crons')).toBe('/?tab=crons');
     expect(resolveSafeTargetUrl('/inbox')).toBe('/?tab=inbox');
     expect(resolveSafeTargetUrl('/settings')).toBe('/?tab=settings');
     expect(resolveSafeTargetUrl('/agents/toy')).toBe('/?tab=chats&agent=toy');
+    expect(resolveSafeTargetUrl('/chat/belya')).toBe('/?tab=chats&agent=belya');
+    expect(resolveSafeTargetUrl('/chat/belya/sessions/sess-9')).toBe(
+      '/?tab=chats&agent=belya&session=sess-9',
+    );
     expect(resolveSafeTargetUrl('/agents/toy/sessions/demo-toy-ops-1')).toBe(
       '/?tab=chats&agent=toy&session=demo-toy-ops-1',
     );

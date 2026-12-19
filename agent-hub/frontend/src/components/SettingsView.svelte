@@ -90,11 +90,14 @@
     }
   }
 
-  async function handleRevokeDevice(sessionId: string): Promise<void> {
+  async function handleRevokeDevice(sessionId: string, isCurrent: boolean): Promise<void> {
     revokingId = sessionId;
     devicesError = null;
     try {
       await auth.revokeDevice(sessionId);
+      if (isCurrent) {
+        onLogout?.();
+      }
     } catch (err) {
       devicesError = err instanceof Error ? err.message : 'Failed to revoke device session.';
     } finally {
@@ -330,7 +333,7 @@
                   type="button"
                   class="btn btn-sm btn-danger"
                   disabled={revokingId === device.session_id}
-                  onclick={() => handleRevokeDevice(device.session_id)}
+                  onclick={() => handleRevokeDevice(device.session_id, device.is_current)}
                 >
                   <Trash2 size={12} />
                   <span>{revokingId === device.session_id ? 'Revoking…' : 'Revoke'}</span>
