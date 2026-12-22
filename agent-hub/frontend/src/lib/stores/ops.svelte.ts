@@ -14,7 +14,7 @@ import {
 
 export type GaugeTier = 'green' | 'amber' | 'red';
 export type CronLayerFilter = 'all' | CronLayer;
-export type NavTab = 'chats' | 'inbox' | 'vps' | 'crons' | 'settings';
+export type NavTab = 'mission' | 'chats' | 'inbox' | 'vps' | 'crons' | 'settings';
 
 export const ALLOWLISTED_RESTART_AGENTS = [
   'toy',
@@ -168,6 +168,7 @@ export interface DeepLinkTarget {
 }
 
 const VALID_NAV_TABS: ReadonlySet<string> = new Set([
+  'mission',
   'chats',
   'inbox',
   'vps',

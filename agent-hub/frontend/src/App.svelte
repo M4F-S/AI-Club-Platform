@@ -5,12 +5,14 @@
   import { HubClient } from './lib/api/client';
   import { AuthStore } from './lib/stores/auth.svelte';
   import { ChatStore } from './lib/stores/chat.svelte';
+  import { MissionStore } from './lib/stores/mission.svelte';
   import { OpsStore } from './lib/stores/ops.svelte';
 
   const client = new HubClient();
   const auth = new AuthStore(client);
   const chat = new ChatStore(client);
   const ops = new OpsStore(client);
+  const mission = new MissionStore(client, chat, ops);
 
   $effect(() => {
     void auth.checkSession();
@@ -25,12 +27,14 @@
       });
     }
     return () => {
+      mission.disconnectStream();
       chat.destroy();
       ops.stopPolling();
     };
   });
 
   async function handleLogout(): Promise<void> {
+    mission.reset();
     chat.destroy();
     ops.reset();
     await auth.logout();
@@ -50,5 +54,5 @@
 {:else if !auth.authenticated}
   <LoginView {auth} />
 {:else}
-  <AppShell {auth} {chat} {ops} onLogout={handleLogout} />
+  <AppShell {auth} {chat} {ops} {mission} onLogout={handleLogout} />
 {/if}

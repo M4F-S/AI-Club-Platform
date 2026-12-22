@@ -2,9 +2,11 @@
   import { untrack } from 'svelte';
   import CalendarClock from 'lucide-svelte/icons/calendar-clock';
   import Inbox from 'lucide-svelte/icons/inbox';
+  import LayoutGrid from 'lucide-svelte/icons/layout-grid';
   import LogOut from 'lucide-svelte/icons/log-out';
   import MessageSquare from 'lucide-svelte/icons/message-square';
   import PanelLeft from 'lucide-svelte/icons/panel-left';
+  import Search from 'lucide-svelte/icons/search';
   import Server from 'lucide-svelte/icons/server';
   import Settings from 'lucide-svelte/icons/settings';
   import Shield from 'lucide-svelte/icons/shield';
@@ -12,6 +14,7 @@
   import X from 'lucide-svelte/icons/x';
   import type { AuthStore } from '../lib/stores/auth.svelte';
   import type { ChatStore } from '../lib/stores/chat.svelte';
+  import type { MissionStore } from '../lib/stores/mission.svelte';
   import {
     formatBytes,
     formatRelativeTime,
@@ -22,8 +25,10 @@
   } from '../lib/stores/ops.svelte';
   import AgentSidebar from './AgentSidebar.svelte';
   import ChatPane from './ChatPane.svelte';
+  import CommandPalette from './CommandPalette.svelte';
   import CronView from './CronView.svelte';
   import InboxView from './InboxView.svelte';
+  import MissionControlView from './MissionControlView.svelte';
   import SettingsView from './SettingsView.svelte';
   import VpsView from './VpsView.svelte';
 
@@ -31,16 +36,19 @@
     auth: AuthStore;
     chat: ChatStore;
     ops: OpsStore;
+    mission: MissionStore;
     onLogout: () => Promise<void> | void;
   }
 
-  let { auth, chat, ops, onLogout }: Props = $props();
+  let { auth, chat, ops, mission, onLogout }: Props = $props();
 
-  let activeTab = $state<NavTab>('chats');
+  let activeTab = $state<NavTab>('mission');
   let mobileSidebarOpen = $state(false);
   let rightRailOpen = $state(true);
+  let cmdkOpen = $state(false);
 
   const NAV_ITEMS: ReadonlyArray<{ id: NavTab; label: string }> = [
+    { id: 'mission', label: 'Mission' },
     { id: 'chats', label: 'Chats' },
     { id: 'inbox', label: 'Inbox' },
     { id: 'vps', label: 'VPS' },
@@ -105,25 +113,69 @@
     };
   });
 
-  // Boot initial data & background polling strictly keyed on auth.authenticated
+  // Boot initial data & live Event Bus SSE strictly keyed on auth.authenticated
   $effect(() => {
     if (!auth.authenticated) return;
     untrack(() => {
       void chat.loadAgents();
+      void mission.loadOverview();
       void ops.loadVpsMetrics();
       void ops.loadInbox();
       void ops.loadCrons();
-      ops.startPolling(15_000);
+      mission.connectStream();
     });
     return () => {
+      mission.disconnectStream();
       ops.stopPolling();
     };
   });
 
+  // Global Cmd+K / Ctrl+K shortcut for Command Palette
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        cmdkOpen = !cmdkOpen;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  async function openAgentChat(agentId: string, sessionId?: string): Promise<void> {
+    selectTab('chats');
+    if (chat.agents.length === 0) {
+      await chat.loadAgents();
+    }
+    await chat.selectAgent(agentId);
+    if (sessionId) {
+      await chat.selectSession(sessionId);
+    }
+  }
+
+  function handlePaletteAction(action: 'new_session' | 'handoff' | 'auto_resume' | 'refresh'): void {
+    if (action === 'refresh') {
+      void mission.loadOverview();
+      void ops.loadVpsMetrics();
+      return;
+    }
+    selectTab('chats');
+    if (action === 'new_session') {
+      void chat.createNewSession();
+    } else if (action === 'handoff') {
+      void chat.triggerManualHandoff();
+    } else if (action === 'auto_resume') {
+      void chat.triggerAutoResumeHandoff();
+    }
+  }
+
   function selectTab(tab: NavTab): void {
     activeTab = tab;
     mobileSidebarOpen = false;
-    if (tab === 'vps' && !ops.metrics) {
+    if (tab === 'mission') {
+      void mission.loadOverview();
+    } else if (tab === 'vps' && !ops.metrics) {
       void ops.loadVpsMetrics();
     } else if (tab === 'crons' && ops.crons.length === 0) {
       void ops.loadCrons();
@@ -152,7 +204,9 @@
 </script>
 
 {#snippet navIcon(id: NavTab, size: number)}
-  {#if id === 'chats'}
+  {#if id === 'mission'}
+    <LayoutGrid {size} />
+  {:else if id === 'chats'}
     <MessageSquare {size} />
   {:else if id === 'inbox'}
     <Inbox {size} />
@@ -190,6 +244,10 @@
               <span class="nav-badge mono" aria-label={`${ops.unreadCount} unread`}>
                 {ops.unreadCount > 99 ? '99+' : ops.unreadCount}
               </span>
+            {:else if item.id === 'mission' && mission.pendingApprovals.length > 0}
+              <span class="nav-badge mono" aria-label={`${mission.pendingApprovals.length} pending approvals`}>
+                {mission.pendingApprovals.length}
+              </span>
             {/if}
           </button>
         {/each}
@@ -197,6 +255,17 @@
     </div>
 
     <div class="topbar-right">
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        onclick={() => (cmdkOpen = true)}
+        title="Search & Command Palette (⌘K)"
+        aria-label="Open command palette"
+      >
+        <Search size={14} />
+        <span class="mono" style="font-size: 11px;">⌘K</span>
+      </button>
+
       {#if ops.metrics}
         <button
           type="button"
@@ -250,7 +319,15 @@
   </header>
 
   <main class="shell-body">
-    {#if activeTab === 'chats'}
+    {#if activeTab === 'mission'}
+      <div class="ops-workspace-scroll">
+        <MissionControlView
+          {mission}
+          onOpenAgent={openAgentChat}
+          onOpenInbox={() => selectTab('inbox')}
+        />
+      </div>
+    {:else if activeTab === 'chats'}
       <div class="cockpit-layout" class:rail-collapsed={!rightRailOpen}>
         <!-- Desktop persistent left sidebar -->
         <div class="cockpit-left">
@@ -443,4 +520,14 @@
       </button>
     {/each}
   </nav>
+
+  <CommandPalette
+    open={cmdkOpen}
+    client={auth.client}
+    agents={chat.agents}
+    onClose={() => (cmdkOpen = false)}
+    onSelectTab={selectTab}
+    onSelectAgent={openAgentChat}
+    onAction={handlePaletteAction}
+  />
 </div>

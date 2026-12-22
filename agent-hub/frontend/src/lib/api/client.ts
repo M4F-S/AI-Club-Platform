@@ -15,18 +15,21 @@ import {
   type DevicesResponse,
   type HandoffPhaseEvent,
   type HandoffRecord,
+  type HubEvent,
   type InboxItem,
   type InboxListResponse,
   type InboxSeverity,
   type LoginRequest,
   type LoginResponse,
   type MeResponse,
+  type MissionOverviewResponse,
   type PasskeyOptionsResponse,
   type PasskeyVerifyResponse,
   type PushSubscribeRequest,
   type PushSubscriptionResponse,
   type RunEvent,
   type RunStatus,
+  type SearchResponse,
   type SessionDetail,
   type SessionSummary,
   type StartRunRequest,
@@ -637,5 +640,76 @@ export class HubClient {
       return { endpoint: subscription.endpoint, created_at: Math.floor(Date.now() / 1000) };
     }
     return this.requestJson<PushSubscriptionResponse>('POST', '/api/push/subscribe', subscription);
+  }
+
+  // ── Phase 1: Mission Control, Unified Event Bus & Global Search ───────────
+
+  async getMissionOverview(): Promise<MissionOverviewResponse> {
+    if (this.demoMode) {
+      const agents = await (await this.getDemo()).listAgents();
+      return {
+        agents: agents.map((a) => ({ ...a, active_run: null, estimated_cost_usd: 0 })),
+        active_runs: [],
+        pending_approvals: [],
+        recent_events: [],
+        spend: { total_cost_usd: 0, total_input_tokens: 0, total_output_tokens: 0, by_agent: [] },
+      };
+    }
+    return this.requestJson<MissionOverviewResponse>('GET', '/api/mission/overview');
+  }
+
+  async globalSearch(
+    query: string,
+    options?: { agentId?: string; limit?: number },
+  ): Promise<SearchResponse> {
+    const clean = query.trim();
+    if (!clean || this.demoMode) {
+      return { query: clean, results: [], count: 0 };
+    }
+    const params = new URLSearchParams({ q: clean });
+    if (options?.agentId) params.set('agent_id', options.agentId);
+    if (options?.limit) params.set('limit', String(options.limit));
+    return this.requestJson<SearchResponse>('GET', `/api/search?${params.toString()}`);
+  }
+
+  async streamHubEvents(
+    onEvent: (ev: HubEvent) => void,
+    options: {
+      topics?: string[];
+      afterId?: number;
+      signal?: AbortSignal;
+      onOpen?: () => void;
+      onError?: (err: Error, attempt: number) => void;
+    } = {},
+  ): Promise<void> {
+    if (this.demoMode) return;
+    const params = new URLSearchParams();
+    if (options.topics && options.topics.length > 0) {
+      params.set('topics', options.topics.join(','));
+    }
+    if (options.afterId && options.afterId > 0) {
+      params.set('after_id', String(options.afterId));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const authHeaders = await this.buildAuthHeaders(false);
+    await streamSse({
+      url: `${this.baseUrl}/api/stream${qs}`,
+      method: 'GET',
+      headers: authHeaders,
+      credentials: this.getCredentialsMode(),
+      fetchImpl: this.fetchImpl,
+      signal: options.signal,
+      initialAfterSeq: options.afterId,
+      reconnect: true,
+      maxReconnectAttempts: 12,
+      onError: options.onError,
+      onEvent: (frame) => {
+        options.onOpen?.();
+        const parsed = safeJsonParse(frame.data) as unknown as HubEvent;
+        if (parsed && typeof parsed.kind === 'string') {
+          onEvent(parsed);
+        }
+      },
+    });
   }
 }

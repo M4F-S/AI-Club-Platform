@@ -413,3 +413,84 @@ export interface PushSubscriptionResponse {
   endpoint: string;
   created_at?: number;
 }
+
+export interface HubEvent {
+  id: number;
+  ts: number;
+  topic: string;
+  agent_id: string;
+  session_id: string;
+  run_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+}
+
+export interface ActiveRunSummary {
+  run_id: string;
+  agent_id: string;
+  session_id: string;
+  status: string;
+  prompt_preview: string;
+  current_tool: string;
+  started_at: number;
+  pending_approval_count: number;
+}
+
+export interface MissionPendingApproval {
+  run_id: string;
+  agent_id: string;
+  session_id: string;
+  request_id: string;
+  tool: string;
+  args: unknown;
+  requires_step_up: boolean;
+  created_at: number;
+}
+
+export interface AgentSpendEntry {
+  agent_id: string;
+  name: string;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface MissionAgentCard extends AgentInfo {
+  context_tokens?: number;
+  active_run?: ActiveRunSummary | null;
+  estimated_cost_usd?: number;
+}
+
+export interface MissionOverviewResponse {
+  agents: MissionAgentCard[];
+  active_runs: ActiveRunSummary[];
+  pending_approvals: MissionPendingApproval[];
+  recent_events: HubEvent[];
+  spend: {
+    total_cost_usd: number;
+    total_input_tokens: number;
+    total_output_tokens: number;
+    by_agent: AgentSpendEntry[];
+  };
+}
+
+export interface SearchResultItem {
+  kind: 'message' | 'handoff' | 'inbox';
+  agent_id: string;
+  session_id: string;
+  role: string;
+  source: string;
+  title: string;
+  snippet: string;
+  timestamp: number;
+  handoff_id?: string;
+  inbox_id?: number;
+  severity?: InboxSeverity;
+  link_url?: string;
+}
+
+export interface SearchResponse {
+  query: string;
+  results: SearchResultItem[];
+  count: number;
+}

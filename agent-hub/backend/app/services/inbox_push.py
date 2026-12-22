@@ -303,7 +303,27 @@ class InboxPushService:
                     )
                     await conn.commit()
                 item["pushed_at"] = pushed_ts
+            event_bus = getattr(self, "_event_bus", None)
+            if event_bus is not None:
+                try:
+                    await event_bus.publish(
+                        "inbox",
+                        "inbox.item",
+                        {
+                            "id": item.get("id"),
+                            "owner": item.get("owner", ""),
+                            "severity": item.get("severity", "info"),
+                            "title": item.get("title", ""),
+                            "link_url": item.get("link_url", ""),
+                        },
+                        agent_id=str(item.get("owner") or ""),
+                    )
+                except Exception:
+                    pass
         return item, created
+
+    def bind_event_bus(self, event_bus: Any) -> None:
+        self._event_bus = event_bus
 
     async def subscribe(
         self,

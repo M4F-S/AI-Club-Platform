@@ -516,7 +516,16 @@ class VpsMetricsService:
                 (cutoff,),
             )
             await conn.commit()
+        event_bus = getattr(self, "_event_bus", None)
+        if event_bus is not None:
+            try:
+                await event_bus.publish("vps", "metrics.updated", serialize_snapshot(snap))
+            except Exception:
+                pass
         return snap
+
+    def bind_event_bus(self, event_bus: Any) -> None:
+        self._event_bus = event_bus
 
     async def get_history(self, hours: int = 24) -> list[dict[str, Any]]:
         """Return chronological `metrics_history` points for the requested time window."""

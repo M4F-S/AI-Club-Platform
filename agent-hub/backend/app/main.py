@@ -22,14 +22,17 @@ from app.db import Database
 from app.routers.agents import router as agents_router
 from app.routers.auth import router as auth_router
 from app.routers.handoffs import router as handoffs_router
+from app.routers.mission import router as mission_router
 from app.routers.ops import router as ops_router
 from app.routers.runs import router as runs_router
 from app.routers.uploads import router as uploads_router
 from app.services.cron_collector import CronCollector
+from app.services.event_bus import ChannelTailer, EventBus
 from app.services.handoff import HandoffService
 from app.services.inbox_push import InboxPushService
 from app.services.media import MediaService
 from app.services.run_manager import RunManager
+from app.services.search_service import SearchService
 from app.services.vps_metrics import VpsMetricsService
 
 STRICT_CSP = (
@@ -126,7 +129,12 @@ def create_app(
         if ops_adapter._restart_handler is None:
             ops_adapter._restart_handler = vps_metrics.restart_agent
 
-    run_manager = RunManager(db, registry, cfg)
+    event_bus = EventBus(db, cfg)
+    run_manager = RunManager(db, registry, cfg, event_bus=event_bus)
+    vps_metrics.bind_event_bus(event_bus)
+    inbox_push.bind_event_bus(event_bus)
+    channel_tailer = ChannelTailer(registry, event_bus)
+    search_service = SearchService(db, registry, cfg)
     media = (
         media_service
         if media_service is not None
@@ -154,16 +162,27 @@ def create_app(
             application.state.inbox_push_service.poll_loop(),
             name="inbox-briefing-poller",
         )
+        tailer_task = asyncio.create_task(
+            application.state.channel_tailer.poll_loop(),
+            name="channel-sqlite-tailer",
+        )
+        bus_prune_task = asyncio.create_task(
+            application.state.event_bus.prune_loop(),
+            name="event-bus-pruner",
+        )
         application.state.media_reaper_task = reaper_task
         application.state.metrics_poller_task = metrics_task
         application.state.inbox_poller_task = inbox_task
+        application.state.channel_tailer_task = tailer_task
+        application.state.event_bus_pruner_task = bus_prune_task
         try:
             yield
         finally:
-            bg_tasks = (reaper_task, metrics_task, inbox_task)
+            bg_tasks = (reaper_task, metrics_task, inbox_task, tailer_task, bus_prune_task)
             for task in bg_tasks:
                 task.cancel()
             await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await application.state.event_bus.aclose()
             await application.state.run_manager.aclose()
             await application.state.handoff_service.aclose()
             await application.state.media_service.aclose()
@@ -186,6 +205,9 @@ def create_app(
     application.state.vps_metrics_service = vps_metrics
     application.state.cron_collector = crons
     application.state.inbox_push_service = inbox_push
+    application.state.event_bus = event_bus
+    application.state.channel_tailer = channel_tailer
+    application.state.search_service = search_service
 
     if cfg.allowed_origins:
         application.add_middleware(
@@ -209,6 +231,7 @@ def create_app(
     application.include_router(runs_router)
     application.include_router(uploads_router)
     application.include_router(handoffs_router)
+    application.include_router(mission_router)
     application.include_router(ops_router)
 
     @application.api_route("/api/health", methods=["GET", "HEAD"])

@@ -552,6 +552,30 @@ export class ChatStore {
   async sendTurn(prompt: string, attachments: AttachmentRef[] = []): Promise<void> {
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt && attachments.length === 0) return;
+
+    // Built-in Hub slash commands (Claude Code parity)
+    if (attachments.length === 0 && cleanPrompt.startsWith('/')) {
+      const [cmdRaw, ...restParts] = cleanPrompt.split(/\s+/);
+      const cmd = cmdRaw.toLowerCase();
+      const rest = restParts.join(' ').trim();
+      if (cmd === '/stop') {
+        await this.stopActiveRun();
+        return;
+      }
+      if (cmd === '/new') {
+        await this.createNewSession(rest);
+        return;
+      }
+      if (cmd === '/handoff') {
+        await this.triggerManualHandoff();
+        return;
+      }
+      if (cmd === '/resume') {
+        await this.triggerAutoResumeHandoff();
+        return;
+      }
+    }
+
     if (!this.activeAgentId) {
       this.error = 'Select an agent before sending a message.';
       return;

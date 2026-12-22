@@ -83,6 +83,10 @@ class _RunState:
         self.ring: deque[_RunEventRecord] = deque(maxlen=ring_limit)
         self.task: asyncio.Task[None] | None = None
         self.approval_requirements: dict[str, bool] = {}
+        self.pending_approvals: dict[str, dict[str, Any]] = {}
+        self.started_at: float = time.time()
+        self.prompt_preview: str = ""
+        self.current_tool: str = ""
 
 
 class RunManager:
@@ -97,6 +101,7 @@ class RunManager:
         keepalive_interval_s: float = 15.0,
         ring_limit: int = 2048,
         max_cached_runs: int = 256,
+        event_bus: Any = None,
     ) -> None:
         self._db = db
         self._registry = registry
@@ -105,6 +110,66 @@ class RunManager:
         self._ring_limit = max(16, ring_limit)
         self._max_cached_runs = max(16, max_cached_runs)
         self._runs: dict[str, _RunState] = {}
+        self._event_bus = event_bus
+
+    def bind_event_bus(self, event_bus: Any) -> None:
+        self._event_bus = event_bus
+
+    async def _emit_bus(
+        self,
+        topic: str,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        agent_id: str = "",
+        session_id: str = "",
+        run_id: str = "",
+    ) -> None:
+        if self._event_bus is None:
+            return
+        try:
+            await self._event_bus.publish(
+                topic,
+                kind,
+                payload,
+                agent_id=agent_id,
+                session_id=session_id,
+                run_id=run_id,
+            )
+        except Exception:
+            pass
+
+    def list_active_runs(self) -> list[dict[str, Any]]:
+        """Return currently running/in-flight runs across the entire fleet."""
+        out: list[dict[str, Any]] = []
+        for st in self._runs.values():
+            if st.terminal:
+                continue
+            out.append(
+                {
+                    "run_id": st.run_id,
+                    "agent_id": st.agent_id,
+                    "session_id": st.session_id,
+                    "status": "awaiting_approval" if st.pending_approvals else st.status,
+                    "prompt_preview": st.prompt_preview,
+                    "current_tool": st.current_tool,
+                    "started_at": st.started_at,
+                    "pending_approval_count": len(st.pending_approvals),
+                }
+            )
+        out.sort(key=lambda item: float(item["started_at"]), reverse=True)
+        return out
+
+    def list_pending_approvals(self) -> list[dict[str, Any]]:
+        """Return all pending HITL tool approvals across Hermes, C99, and Ops."""
+        out: list[dict[str, Any]] = []
+        for st in self._runs.values():
+            if st.terminal:
+                continue
+            for item in st.pending_approvals.values():
+                out.append(dict(item))
+        out.sort(key=lambda item: float(item.get("created_at") or 0.0), reverse=True)
+        return out
 
     def _extra_secrets(self) -> tuple[str, ...]:
         if self._settings is None:
@@ -216,8 +281,24 @@ class RunManager:
             session_id=clean_sid,
             ring_limit=self._ring_limit,
         )
+        state.started_at = now
+        state.prompt_preview = prompt_preview
         self._runs[effective_run_id] = state
         self._prune_finished_runs()
+        await self._emit_bus(
+            "runs",
+            "run.started",
+            {
+                "run_id": effective_run_id,
+                "agent_id": agent_id,
+                "session_id": clean_sid,
+                "prompt_preview": prompt_preview,
+                "started_at": now,
+            },
+            agent_id=agent_id,
+            session_id=clean_sid,
+            run_id=effective_run_id,
+        )
         state.task = asyncio.create_task(
             self._execute_run(state, adapter, clean_sid, prompt, list(attachments)),
             name=f"run-{agent_id}-{effective_run_id[:8]}",
@@ -266,17 +347,79 @@ class RunManager:
         async with state.condition:
             state.ring.append(record)
             state.last_seq = seq
-            if clean_type == "approval.requested":
+            if clean_type == "tool.started":
+                state.current_tool = str(data.get("name") or data.get("tool") or "").strip()
+            elif clean_type == "tool.completed":
+                state.current_tool = ""
+            elif clean_type == "approval.requested":
                 req_id = str(data.get("request_id") or "").strip()
                 if req_id:
                     needs_step_up = bool(data.get("requires_step_up", False))
                     if state.agent_id == "ops" and data.get("tool") in STEP_UP_TOOLS:
                         needs_step_up = True
                     state.approval_requirements[req_id] = needs_step_up
+                    state.pending_approvals[req_id] = {
+                        "run_id": state.run_id,
+                        "agent_id": state.agent_id,
+                        "session_id": state.session_id,
+                        "request_id": req_id,
+                        "tool": str(data.get("tool") or data.get("name") or "tool"),
+                        "args": data.get("args", {}),
+                        "requires_step_up": needs_step_up,
+                        "created_at": now,
+                    }
             if terminal_status is not None:
                 state.terminal = True
                 state.status = terminal_status
+                state.current_tool = ""
+                state.pending_approvals.clear()
             state.condition.notify_all()
+
+        if clean_type == "approval.requested":
+            await self._emit_bus(
+                "approvals",
+                "approval.requested",
+                {
+                    "run_id": state.run_id,
+                    "agent_id": state.agent_id,
+                    "session_id": state.session_id,
+                    "request_id": str(data.get("request_id") or ""),
+                    "tool": str(data.get("tool") or data.get("name") or "tool"),
+                    "requires_step_up": bool(data.get("requires_step_up", False)),
+                },
+                agent_id=state.agent_id,
+                session_id=state.session_id,
+                run_id=state.run_id,
+            )
+        elif clean_type == "tool.started":
+            await self._emit_bus(
+                "runs",
+                "tool.started",
+                {
+                    "run_id": state.run_id,
+                    "agent_id": state.agent_id,
+                    "session_id": state.session_id,
+                    "tool": state.current_tool,
+                },
+                agent_id=state.agent_id,
+                session_id=state.session_id,
+                run_id=state.run_id,
+            )
+        elif terminal_status is not None:
+            await self._emit_bus(
+                "runs",
+                clean_type,
+                {
+                    "run_id": state.run_id,
+                    "agent_id": state.agent_id,
+                    "session_id": state.session_id,
+                    "status": terminal_status,
+                    "error": error_text,
+                },
+                agent_id=state.agent_id,
+                session_id=state.session_id,
+                run_id=state.run_id,
+            )
 
     async def _mark_cancelled_best_effort(self, state: _RunState) -> None:
         err_msg = "run cancelled on shutdown"
@@ -646,6 +789,23 @@ class RunManager:
                 },
             )
             await conn.commit()
+
+        state = self._runs.get(run_id)
+        if state is not None:
+            state.pending_approvals.pop(clean_req_id, None)
+        await self._emit_bus(
+            "approvals",
+            "approval.resolved",
+            {
+                "run_id": run_id,
+                "agent_id": agent_id,
+                "request_id": clean_req_id,
+                "choice": normalized_choice,
+            },
+            agent_id=agent_id,
+            session_id=str(run_info.get("session_id") or ""),
+            run_id=run_id,
+        )
         return normalized_choice
 
     async def stop_run(

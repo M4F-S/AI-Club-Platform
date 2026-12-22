@@ -204,6 +204,19 @@ CREATE TABLE IF NOT EXISTS copilot_approvals (
     expires_at REAL NOT NULL,
     resolved_at REAL
 );
+
+CREATE TABLE IF NOT EXISTS hub_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    topic TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_hub_events_ts ON hub_events(ts);
+CREATE INDEX IF NOT EXISTS idx_hub_events_topic_id ON hub_events(topic, id);
 """
 
 
