@@ -48,6 +48,8 @@ KEYFRAME_COUNT = 6
 MAX_ZIP_PREVIEW_ENTRIES = 500
 FFMPEG_TIMEOUT_SECONDS = 120.0
 FFPROBE_TIMEOUT_SECONDS = 15.0
+WHISPER_TIMEOUT_SECONDS = 90.0
+_WHISPER_BLANK_RE = re.compile(r"\[BLANK_AUDIO\]|\(blank audio\)", re.IGNORECASE)
 
 _UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -492,6 +494,7 @@ class MediaService:
         http_client: httpx.AsyncClient | None = None,
         ffmpeg_runner: CommandRunner | None = None,
         ffprobe_runner: CommandRunner | None = None,
+        whisper_runner: CommandRunner | None = None,
         raw_ttl_seconds: float = DEFAULT_RAW_TTL_SECONDS,
         chunk_size_bytes: int = CHUNK_SIZE_BYTES,
         reaper_interval_seconds: float = DEFAULT_REAPER_INTERVAL_SECONDS,
@@ -515,6 +518,7 @@ class MediaService:
         self._http_client = http_client or httpx.AsyncClient(timeout=60.0)
         self._ffmpeg_runner = ffmpeg_runner
         self._ffprobe_runner = ffprobe_runner
+        self._whisper_runner = whisper_runner
         self._quota_lock = asyncio.Lock()
         self._upload_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
@@ -559,6 +563,19 @@ class MediaService:
         if self._ffprobe_runner is not None:
             return await self._ffprobe_runner(argv)
         return await _default_command_runner(argv, timeout=FFPROBE_TIMEOUT_SECONDS)
+
+    def _has_local_whisper(self) -> bool:
+        if self._whisper_runner is not None:
+            return True
+        return (
+            self.settings.whisper_cpp_bin.is_file()
+            and self.settings.whisper_cpp_model.is_file()
+        )
+
+    async def _run_whisper(self, argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        if self._whisper_runner is not None:
+            return await self._whisper_runner(argv)
+        return await _default_command_runner(argv, timeout=WHISPER_TIMEOUT_SECONDS)
 
     def _scrub(self, text: str) -> str:
         return scrub_secrets(text, extra_secrets=self.settings.configured_secrets())
@@ -911,6 +928,87 @@ class MediaService:
             return False, detail[:300] or f"ffmpeg exited {rc}"
         return True, ""
 
+    async def _normalize_audio_to_wav16k(self, src_path: Path, wav_path: Path) -> tuple[bool, str]:
+        wav_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ]
+        rc, _, stderr = await self._run_ffmpeg(argv)
+        if rc != 0 or not wav_path.is_file() or wav_path.stat().st_size == 0:
+            detail = self._scrub(stderr.decode("utf-8", errors="replace").strip())
+            return False, detail[:300] or f"ffmpeg wav exited {rc}"
+        return True, ""
+
+    async def _transcribe_with_whisper_cpp(self, wav_path: Path) -> str:
+        argv = [
+            str(self.settings.whisper_cpp_bin),
+            "-m",
+            str(self.settings.whisper_cpp_model),
+            "-f",
+            str(wav_path),
+            "-nt",
+            "-np",
+            "-t",
+            "2",
+        ]
+        rc, stdout, stderr = await self._run_whisper(argv)
+        if rc != 0:
+            detail = self._scrub(stderr.decode("utf-8", errors="replace").strip())
+            raise MediaProcessingError(
+                f"whisper.cpp exited {rc}: {detail[:300]}",
+                status_code=502,
+            )
+        raw_text = stdout.decode("utf-8", errors="replace")
+        cleaned = _WHISPER_BLANK_RE.sub("", raw_text)
+        return " ".join(cleaned.split()).strip()
+
+    async def _transcribe_audio(
+        self,
+        src_path: Path,
+        mp3_path: Path,
+        derived_dir: Path,
+        stem: str,
+    ) -> tuple[str, str, str]:
+        """Transcribe audio via local whisper.cpp primary with OpenRouter fallback."""
+        local_err: MediaProcessingError | None = None
+        if self._has_local_whisper():
+            wav_path = derived_dir / f"{stem}_16k.wav"
+            try:
+                wav_ok, wav_detail = await self._normalize_audio_to_wav16k(src_path, wav_path)
+                if not wav_ok:
+                    raise MediaProcessingError(
+                        f"WAV normalization failed: {wav_detail}",
+                        status_code=502,
+                    )
+                text = await self._transcribe_with_whisper_cpp(wav_path)
+                return text, "whisper.cpp", self.settings.whisper_cpp_model.name
+            except MediaProcessingError as exc:
+                local_err = exc
+            finally:
+                _unlink_file_size(wav_path)
+
+        if self.settings.openrouter_api_key:
+            text = await self._transcribe_mp3(mp3_path)
+            return text, "openrouter", self.openrouter_model
+
+        if local_err is not None:
+            raise local_err
+        raise MediaProcessingError(
+            "No STT provider configured (local whisper.cpp unavailable and OPENROUTER_API_KEY unset)",
+            status_code=503,
+        )
+
     async def _extract_video_keyframes(
         self, src_path: Path, derived_dir: Path, duration_s: float
     ) -> tuple[list[Path], str]:
@@ -1058,9 +1156,13 @@ class MediaService:
             if ok:
                 meta["normalized_audio_path"] = str(mp3_path)
                 preview_path = str(mp3_path)
-                if self.settings.openrouter_api_key:
+                if self._has_local_whisper() or self.settings.openrouter_api_key:
                     try:
-                        transcript = await self._transcribe_mp3(mp3_path)
+                        transcript, stt_provider, stt_model = await self._transcribe_audio(
+                            staged_path, mp3_path, derived_dir, stem
+                        )
+                        meta["stt_provider"] = stt_provider
+                        meta["stt_model"] = stt_model
                     except MediaProcessingError as exc:
                         warnings.append(self._scrub(str(exc)))
             else:
@@ -1076,9 +1178,13 @@ class MediaService:
             audio_ok, audio_err = await self._normalize_audio_to_mp3(staged_path, mp3_path)
             if audio_ok:
                 meta["normalized_audio_path"] = str(mp3_path)
-                if self.settings.openrouter_api_key:
+                if self._has_local_whisper() or self.settings.openrouter_api_key:
                     try:
-                        transcript = await self._transcribe_mp3(mp3_path)
+                        transcript, stt_provider, stt_model = await self._transcribe_audio(
+                            staged_path, mp3_path, derived_dir, stem
+                        )
+                        meta["stt_provider"] = stt_provider
+                        meta["stt_model"] = stt_model
                     except MediaProcessingError as exc:
                         warnings.append(self._scrub(str(exc)))
             else:
@@ -1207,11 +1313,15 @@ class MediaService:
                     status_code=502,
                 )
 
-            transcript = await self._transcribe_mp3(mp3_path)
+            transcript, stt_provider, stt_model = await self._transcribe_audio(
+                staged_path, mp3_path, derived_dir, stem
+            )
             meta: dict[str, Any] = {
                 "duration_s": duration_s,
                 "normalized_audio_path": str(mp3_path),
                 "thumbnail_url": f"/api/uploads/{upload_id}/preview",
+                "stt_provider": stt_provider,
+                "stt_model": stt_model,
             }
             expires_at = now + self.raw_ttl_seconds
             async with self.db.connect() as conn:
@@ -1255,6 +1365,8 @@ class MediaService:
             "transcript": transcript,
             "duration_s": duration_s,
             "upload_id": upload_id,
+            "provider": stt_provider,
+            "model": stt_model,
         }
 
     async def get_preview(self, upload_id: str, *, raw: bool = False) -> PreviewFile:

@@ -38,6 +38,7 @@ export interface LoginRequest {
   totp_code?: string;
   client_type?: ClientType;
   device_name?: string;
+  remember_device?: boolean;
 }
 
 export interface LoginResponse {

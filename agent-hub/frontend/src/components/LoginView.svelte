@@ -11,10 +11,15 @@
 
   let username = $state('');
   let password = $state('');
-  let totpCode = $state('');
+  let totpDigits = $state<string[]>(['', '', '', '', '', '']);
+  let totpInputs = $state<Array<HTMLInputElement | null>>([null, null, null, null, null, null]);
+  let rememberDevice = $state(true);
   let requireTotp = $state(false);
   let showServerUrl = $state(false);
   let serverUrlDraft = $state('');
+  let formEl: HTMLFormElement | null = null;
+
+  let totpCode = $derived(totpDigits.join(''));
 
   $effect(() => {
     serverUrlDraft = auth.serverUrl;
@@ -49,10 +54,11 @@
       username: username.trim(),
       password,
       totp_code: requireTotp ? totpCode.replace(/\D/g, '').slice(0, 6) || undefined : undefined,
+      remember_device: rememberDevice,
     });
     if (ok) {
       password = '';
-      totpCode = '';
+      totpDigits = ['', '', '', '', '', ''];
       onAuthenticated?.();
     }
   }
@@ -74,9 +80,66 @@
     }
   }
 
-  function handleTotpInput(event: Event): void {
+  function fillOtpFrom(startIndex: number, raw: string): void {
+    const cleaned = raw.replace(/\D/g, '').slice(0, 6 - startIndex);
+    if (!cleaned) return;
+    const next = [...totpDigits];
+    for (let i = 0; i < cleaned.length; i += 1) {
+      next[startIndex + i] = cleaned[i];
+    }
+    totpDigits = next;
+    const focusIdx = Math.min(5, startIndex + cleaned.length);
+    totpInputs[focusIdx]?.focus();
+    if (next.every((d) => d.length === 1) && username.trim() && password && !auth.loading) {
+      formEl?.requestSubmit();
+    }
+  }
+
+  function handleOtpInput(index: number, event: Event): void {
     const target = event.currentTarget as HTMLInputElement;
-    totpCode = target.value.replace(/\D/g, '').slice(0, 6);
+    const digits = target.value.replace(/\D/g, '');
+    if (!digits) {
+      const next = [...totpDigits];
+      next[index] = '';
+      totpDigits = next;
+      return;
+    }
+    if (digits.length > 1) {
+      fillOtpFrom(index, digits);
+      return;
+    }
+    const next = [...totpDigits];
+    next[index] = digits;
+    totpDigits = next;
+    if (index < 5) {
+      totpInputs[index + 1]?.focus();
+    } else if (next.every((d) => d.length === 1) && username.trim() && password && !auth.loading) {
+      formEl?.requestSubmit();
+    }
+  }
+
+  function handleOtpKeydown(index: number, event: KeyboardEvent): void {
+    if (event.key === 'Backspace' && !totpDigits[index] && index > 0) {
+      const next = [...totpDigits];
+      next[index - 1] = '';
+      totpDigits = next;
+      totpInputs[index - 1]?.focus();
+      event.preventDefault();
+    } else if (event.key === 'ArrowLeft' && index > 0) {
+      totpInputs[index - 1]?.focus();
+      event.preventDefault();
+    } else if (event.key === 'ArrowRight' && index < 5) {
+      totpInputs[index + 1]?.focus();
+      event.preventDefault();
+    }
+  }
+
+  function handleOtpPaste(index: number, event: ClipboardEvent): void {
+    const text = event.clipboardData?.getData('text') ?? '';
+    const digits = text.replace(/\D/g, '');
+    if (!digits) return;
+    event.preventDefault();
+    fillOtpFrom(digits.length >= 6 ? 0 : index, digits);
   }
 </script>
 
@@ -106,7 +169,7 @@
       </div>
     {/if}
 
-    <form class="login-form" onsubmit={handleSubmit}>
+    <form class="login-form" bind:this={formEl} onsubmit={handleSubmit}>
       <div class="field-group">
         <label class="field-label" for="login-username">Username</label>
         <input
@@ -137,23 +200,40 @@
 
       {#if requireTotp}
         <div class="field-group">
-          <label class="field-label" for="login-totp">
+          <label class="field-label" for="login-totp-0">
             <span>6-Digit TOTP Code</span>
             <span class="mono" style="color: var(--text-muted); font-weight: 400;">MFA</span>
           </label>
-          <input
-            id="login-totp"
-            class="field-input mono"
-            type="text"
-            inputmode="numeric"
-            autocomplete="one-time-code"
-            placeholder="000000"
-            value={totpCode}
-            oninput={handleTotpInput}
-            disabled={auth.loading}
-          />
+          <div class="otp-grid" role="group" aria-label="6-digit authenticator code">
+            {#each totpDigits as digit, idx (idx)}
+              <input
+                id={`login-totp-${idx}`}
+                bind:this={totpInputs[idx]}
+                class="field-input mono otp-box"
+                type="text"
+                inputmode="numeric"
+                autocomplete={idx === 0 ? 'one-time-code' : 'off'}
+                maxlength={6}
+                aria-label={`Digit ${idx + 1} of 6`}
+                value={digit}
+                oninput={(e) => handleOtpInput(idx, e)}
+                onkeydown={(e) => handleOtpKeydown(idx, e)}
+                onpaste={(e) => handleOtpPaste(idx, e)}
+                disabled={auth.loading}
+              />
+            {/each}
+          </div>
         </div>
       {/if}
+
+      <label class="trust-device-row">
+        <input
+          type="checkbox"
+          bind:checked={rememberDevice}
+          disabled={auth.loading}
+        />
+        <span>Trust this device for 30 days</span>
+      </label>
 
       <button
         type="button"
@@ -216,3 +296,35 @@
     </div>
   </section>
 </main>
+
+<style>
+  .otp-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .otp-box {
+    text-align: center;
+    font-size: 1.05rem;
+    font-weight: 600;
+    padding: 10px 0;
+  }
+
+  .trust-device-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .trust-device-row input[type='checkbox'] {
+    accent-color: var(--accent-primary);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+</style>

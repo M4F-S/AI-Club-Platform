@@ -8,10 +8,14 @@
 extern "C" {
 #endif
 
+typedef void (*BelyaChatStepYieldFn)(void *userdata);
+
 typedef struct BelyaChatBridgeCtx {
     BelyaHarness *harness;
     char active_session_id[128];
     char active_title[256];
+    BelyaChatStepYieldFn on_step_yield;
+    void *on_step_yield_ud;
 } BelyaChatBridgeCtx;
 
 ChatSocketServer *belya_chat_bridge_start(BelyaHarness *harness,

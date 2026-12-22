@@ -52,6 +52,7 @@ class LoginRequest(BaseModel):
     totp_code: str = Field(default="", max_length=16)
     client_type: Literal["web", "native"] = "web"
     device_name: str = Field(default="", max_length=128)
+    remember_device: bool = False
 
 
 class StepUpRequest(BaseModel):
@@ -88,10 +89,11 @@ def _issue_session_response(
     expires_at: float,
 ) -> dict[str, Any]:
     if auth_mode == "cookie":
+        max_age = max(60, int(expires_at - time.time()))
         response.set_cookie(
             key=session_cookie_name(settings),
             value=raw_token,
-            max_age=settings.session_ttl_seconds,
+            max_age=max_age,
             path="/",
             httponly=True,
             secure=settings.secure_cookies,
@@ -211,6 +213,11 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
             reason=f"totp_{auth_mode}",
             now=now,
         )
+        session_ttl = (
+            settings.native_session_ttl_seconds
+            if (auth_mode == "bearer" or body.remember_device)
+            else settings.session_ttl_seconds
+        )
         session_id, raw_token, csrf_token, expires_at = await create_auth_session(
             conn,
             user_id=int(user_row["id"]),
@@ -220,6 +227,7 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
             user_agent=user_agent,
             settings=settings,
             now=now,
+            ttl_seconds=session_ttl,
         )
         await record_audit(
             conn,

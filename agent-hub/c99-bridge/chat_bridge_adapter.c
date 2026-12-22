@@ -10,6 +10,71 @@ typedef struct WebPermPromptCtx {
     unsigned int req_seq;
 } WebPermPromptCtx;
 
+typedef struct WebStreamCtx {
+    const ChatTurnSink *sink;
+} WebStreamCtx;
+
+static void append_json_escaped_to_dyn(DynString *dst, const char *s) {
+    const unsigned char *p = (const unsigned char *)(s ? s : "");
+    char hex_buf[8];
+    dyn_str_append(dst, "\"");
+    while (*p != '\0') {
+        unsigned char c = *p++;
+        char ch[2];
+        switch (c) {
+        case '"':
+            dyn_str_append(dst, "\\\"");
+            break;
+        case '\\':
+            dyn_str_append(dst, "\\\\");
+            break;
+        case '\b':
+            dyn_str_append(dst, "\\b");
+            break;
+        case '\f':
+            dyn_str_append(dst, "\\f");
+            break;
+        case '\n':
+            dyn_str_append(dst, "\\n");
+            break;
+        case '\r':
+            dyn_str_append(dst, "\\r");
+            break;
+        case '\t':
+            dyn_str_append(dst, "\\t");
+            break;
+        default:
+            if (c < 0x20u) {
+                snprintf(hex_buf, sizeof(hex_buf), "\\u%04x", (unsigned int)c);
+                dyn_str_append(dst, hex_buf);
+            } else {
+                ch[0] = (char)c;
+                ch[1] = '\0';
+                dyn_str_append(dst, ch);
+            }
+            break;
+        }
+    }
+    dyn_str_append(dst, "\"");
+}
+
+static void web_chat_stream_cb(const char *chunk, bool is_reasoning, void *userdata) {
+    WebStreamCtx *sctx = (WebStreamCtx *)userdata;
+    DynString fields;
+    if (!sctx || !sctx->sink || !sctx->sink->emit_event || !chunk || chunk[0] == '\0') {
+        return;
+    }
+    fields = dyn_str_new();
+    dyn_str_append(&fields, "\"delta\":");
+    append_json_escaped_to_dyn(&fields, chunk);
+    if (fields.data) {
+        (void)sctx->sink->emit_event(sctx->sink->turn_ctx,
+                                     is_reasoning ? "thinking.delta" : "text.delta",
+                                     fields.data);
+    }
+    dyn_str_free(&fields);
+}
+
 static void copy_str_trunc(char *dst, size_t cap, const char *src) {
     size_t len;
     if (!dst || cap == 0) {
@@ -190,6 +255,11 @@ static bool bridge_run_turn(void *ctx,
     BelyaPermissionPromptFn prev_perm_fn;
     void *prev_perm_ud;
     WebPermPromptCtx perm_ctx;
+    TokenStreamCallback prev_stream_cb = NULL;
+    void *prev_stream_ud = NULL;
+    bool prev_streaming = false;
+    bool stream_hooked = false;
+    WebStreamCtx stream_ctx;
     bool turn_running = true;
     int max_steps = 10;
     char *final_response_text = NULL;
@@ -223,6 +293,17 @@ static bool bridge_run_turn(void *ctx,
     perm_ctx.req_seq = 0u;
     harness->permission_prompt_fn = web_chat_permission_prompt_cb;
     harness->permission_userdata = &perm_ctx;
+
+    stream_ctx.sink = sink;
+    if (agent->gateway && sink && sink->emit_event) {
+        prev_stream_cb = agent->gateway->stream_cb;
+        prev_stream_ud = agent->gateway->stream_userdata;
+        prev_streaming = agent->gateway->streaming;
+        agent->gateway->stream_cb = web_chat_stream_cb;
+        agent->gateway->stream_userdata = &stream_ctx;
+        agent->gateway->streaming = true;
+        stream_hooked = true;
+    }
 
     accum_content = dyn_str_new();
     belya_agent_add_message(agent, "user", prompt);
@@ -358,8 +439,16 @@ static bool bridge_run_turn(void *ctx,
         if (cancelled) {
             break;
         }
+        if (turn_running && bctx->on_step_yield) {
+            bctx->on_step_yield(bctx->on_step_yield_ud);
+        }
     }
 
+    if (stream_hooked && agent->gateway) {
+        agent->gateway->stream_cb = prev_stream_cb;
+        agent->gateway->stream_userdata = prev_stream_ud;
+        agent->gateway->streaming = prev_streaming;
+    }
     harness->permission_prompt_fn = prev_perm_fn;
     harness->permission_userdata = prev_perm_ud;
 

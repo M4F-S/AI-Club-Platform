@@ -251,6 +251,7 @@ async def create_auth_session(
     user_agent: str,
     settings: Settings,
     now: float | None = None,
+    ttl_seconds: int | None = None,
 ) -> tuple[str, str, str, float]:
     """Create a new cookie or bearer session and return (session_id, raw_token, csrf_token, expires_at)."""
     ts = now if now is not None else time.time()
@@ -259,9 +260,13 @@ async def create_auth_session(
     token_hash = hash_token(raw_token)
     csrf_token = secrets.token_urlsafe(32)
     ttl = (
-        settings.native_session_ttl_seconds
-        if auth_mode == "bearer"
-        else settings.session_ttl_seconds
+        int(ttl_seconds)
+        if ttl_seconds is not None and ttl_seconds > 0
+        else (
+            settings.native_session_ttl_seconds
+            if auth_mode == "bearer"
+            else settings.session_ttl_seconds
+        )
     )
     expires_at = ts + ttl
     clean_device = device_name.strip() or (

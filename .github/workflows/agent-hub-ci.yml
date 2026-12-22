@@ -1,0 +1,67 @@
+name: Sovereign Agent Hub CI
+
+on:
+  push:
+    branches: [master, main, agent_chat_web_interface]
+    paths:
+      - 'agent-hub/**'
+      - '.github/workflows/agent-hub-ci.yml'
+  pull_request:
+    paths:
+      - 'agent-hub/**'
+      - '.github/workflows/agent-hub-ci.yml'
+
+jobs:
+  backend:
+    name: Backend (pytest -W error)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        working-directory: agent-hub/backend
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-asyncio
+      - name: Run backend tests
+        working-directory: agent-hub/backend
+        run: pytest -q -W error
+      - name: Verify deploy scripts syntax
+        run: |
+          bash -n agent-hub/deploy/cutover.sh
+          bash -n agent-hub/deploy/install_c99_bridge.sh
+          python3 -m py_compile agent-hub/deploy/smoke_verify.py
+
+  c99-bridge:
+    name: C99 Bridge (unit + ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run C99 unit tests + sanitizers
+        working-directory: agent-hub/c99-bridge
+        run: |
+          make test
+          make test_asan
+
+  frontend:
+    name: Frontend (vitest + svelte-check + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: agent-hub/frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: agent-hub/frontend
+        run: npm ci
+      - name: Run unit tests, type checks, and production build
+        working-directory: agent-hub/frontend
+        run: |
+          npx vitest run
+          npx tsc --noEmit
+          npx svelte-check --tsconfig ./tsconfig.json
+          npm run build

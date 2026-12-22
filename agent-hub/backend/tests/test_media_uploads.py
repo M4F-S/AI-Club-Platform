@@ -1274,3 +1274,120 @@ async def test_video_preview_raw_streaming_and_deleted_fallback(tmp_path: Path) 
             assert poster_still.status_code == 200
             assert poster_still.headers["content-type"].startswith("image/jpeg")
 
+
+@pytest.mark.asyncio
+async def test_voice_transcribe_uses_local_whisper_cpp_primary(tmp_path: Path) -> None:
+    """When local whisper.cpp is available, transcribe_voice uses it without calling OpenRouter."""
+    settings = _make_settings(tmp_path, openrouter_api_key="")
+    registry = _build_registry(tmp_path)
+    db = Database(settings.db_path)
+
+    openrouter_called = False
+
+    def _or_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal openrouter_called
+        openrouter_called = True
+        return httpx.Response(500, json={"error": "should not be called"})
+
+    async def _fake_ffmpeg(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        out_path = Path(argv[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"RIFF_FAKE_AUDIO_BYTES")
+        return 0, b"", b""
+
+    async def _fake_ffprobe(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        del argv
+        return 0, b"2.5\n", b""
+
+    whisper_calls: list[list[str]] = []
+
+    async def _fake_whisper(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        whisper_calls.append(list(argv))
+        return 0, b"  Hello from local whisper [BLANK_AUDIO]  \n", b""
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_or_handler)) as or_client:
+        media = MediaService(
+            db,
+            registry,
+            settings,
+            http_client=or_client,
+            ffmpeg_runner=_fake_ffmpeg,
+            ffprobe_runner=_fake_ffprobe,
+            whisper_runner=_fake_whisper,
+        )
+        _, client, headers = await _seed_and_client(settings, registry, media)
+        try:
+            resp = await client.post(
+                "/api/voice/transcribe",
+                files={"file": ("note.webm", b"WEBM_VOICE_DATA", "audio/webm")},
+                data={"agent_id": "toy"},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["transcript"] == "Hello from local whisper"
+            assert body["provider"] == "whisper.cpp"
+            assert body["model"] == "ggml-base.en.bin"
+            assert body["duration_s"] == pytest.approx(2.5)
+            assert not openrouter_called
+            assert len(whisper_calls) == 1
+            assert "-nt" in whisper_calls[0]
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_voice_transcribe_falls_back_to_openrouter_when_whisper_fails(tmp_path: Path) -> None:
+    """When local whisper.cpp exits non-zero, transcribe_voice falls back to OpenRouter."""
+    settings = _make_settings(tmp_path)
+    registry = _build_registry(tmp_path)
+    db = Database(settings.db_path)
+
+    def _or_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Fallback transcript from OpenRouter"}}]},
+        )
+
+    async def _fake_ffmpeg(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        out_path = Path(argv[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"FAKE_AUDIO_BYTES")
+        return 0, b"", b""
+
+    async def _fake_ffprobe(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        del argv
+        return 0, b"1.8\n", b""
+
+    async def _failing_whisper(argv: Sequence[str]) -> tuple[int, bytes, bytes]:
+        del argv
+        return 1, b"", b"whisper model load error"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_or_handler)) as or_client:
+        media = MediaService(
+            db,
+            registry,
+            settings,
+            http_client=or_client,
+            ffmpeg_runner=_fake_ffmpeg,
+            ffprobe_runner=_fake_ffprobe,
+            whisper_runner=_failing_whisper,
+        )
+        _, client, headers = await _seed_and_client(settings, registry, media)
+        try:
+            resp = await client.post(
+                "/api/voice/transcribe",
+                files={"file": ("note.webm", b"WEBM_VOICE_DATA", "audio/webm")},
+                data={"agent_id": "toy"},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["transcript"] == "Fallback transcript from OpenRouter"
+            assert body["provider"] == "openrouter"
+            assert body["model"] == media.openrouter_model
+        finally:
+            await client.aclose()
+
+

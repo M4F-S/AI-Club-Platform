@@ -1,5 +1,5 @@
 import { getPlatform, type PlatformAdapter } from '../platform';
-import { DemoTransport } from './demoTransport';
+import type { DemoTransport } from './demoTransport';
 import { streamSse } from './sse';
 import {
   HubApiError,
@@ -79,14 +79,20 @@ export class HubClient {
   private csrfToken: string | null = null;
   private readonly platform: PlatformAdapter;
   private readonly fetchImpl: typeof fetch;
-  private readonly demo: DemoTransport;
+  private demoPromise: Promise<DemoTransport> | null = null;
 
   constructor(options: HubClientOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? '');
     this.platform = options.platform ?? getPlatform();
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.demoMode = Boolean(options.demoMode);
-    this.demo = new DemoTransport();
+  }
+
+  private getDemo(): Promise<DemoTransport> {
+    if (!this.demoPromise) {
+      this.demoPromise = import('./demoTransport').then((mod) => new mod.DemoTransport());
+    }
+    return this.demoPromise;
   }
 
   setBaseUrl(url: string): void {
@@ -197,7 +203,7 @@ export class HubClient {
       client_type: req.client_type ?? (this.platform.isNative ? 'native' : 'web'),
     };
     const res = this.demoMode
-      ? await this.demo.login(payload)
+      ? await (await this.getDemo()).login(payload)
       : await this.requestJson<LoginResponse>('POST', '/api/auth/login', payload);
 
     if (res.auth_mode === 'bearer' && res.access_token) {
@@ -222,7 +228,7 @@ export class HubClient {
 
   async me(): Promise<MeResponse> {
     const res = this.demoMode
-      ? await this.demo.me()
+      ? await (await this.getDemo()).me()
       : await this.requestJson<MeResponse>('GET', '/api/auth/me');
     if (res.csrf_token) {
       this.csrfToken = res.csrf_token;
@@ -231,14 +237,14 @@ export class HubClient {
   }
 
   async stepUp(totpCode: string): Promise<StepUpResponse> {
-    if (this.demoMode) return this.demo.stepUp();
+    if (this.demoMode) return (await this.getDemo()).stepUp();
     return this.requestJson<StepUpResponse>('POST', '/api/auth/step-up', {
       totp_code: totpCode,
     });
   }
 
   async listDevices(): Promise<DevicesResponse> {
-    if (this.demoMode) return this.demo.listDevices();
+    if (this.demoMode) return (await this.getDemo()).listDevices();
     return this.requestJson<DevicesResponse>('GET', '/api/auth/devices');
   }
 
@@ -292,7 +298,7 @@ export class HubClient {
   // ── Agents & Sessions ──────────────────────────────────────────────────────
 
   async listAgents(): Promise<AgentInfo[]> {
-    if (this.demoMode) return this.demo.listAgents();
+    if (this.demoMode) return (await this.getDemo()).listAgents();
     const res = await this.requestJson<{ agents: AgentInfo[] }>('GET', '/api/agents');
     return res.agents;
   }
@@ -301,7 +307,7 @@ export class HubClient {
     agentId: string,
     options?: { includeArchived?: boolean },
   ): Promise<SessionSummary[]> {
-    if (this.demoMode) return this.demo.listSessions(agentId, Boolean(options?.includeArchived));
+    if (this.demoMode) return (await this.getDemo()).listSessions(agentId, Boolean(options?.includeArchived));
     const qs = options?.includeArchived ? '?include_archived=true' : '';
     const res = await this.requestJson<{ sessions: SessionSummary[] }>(
       'GET',
@@ -315,7 +321,7 @@ export class HubClient {
     title = '',
     parentSessionId: string | null = null,
   ): Promise<SessionSummary> {
-    if (this.demoMode) return this.demo.createSession(agentId, title, parentSessionId);
+    if (this.demoMode) return (await this.getDemo()).createSession(agentId, title, parentSessionId);
     return this.requestJson<SessionSummary>(
       'POST',
       `/api/agents/${encodeURIComponent(agentId)}/sessions`,
@@ -324,7 +330,7 @@ export class HubClient {
   }
 
   async getSessionDetail(agentId: string, sessionId: string): Promise<SessionDetail> {
-    if (this.demoMode) return this.demo.getSessionDetail(agentId, sessionId);
+    if (this.demoMode) return (await this.getDemo()).getSessionDetail(agentId, sessionId);
     return this.requestJson<SessionDetail>(
       'GET',
       `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}`,
@@ -336,7 +342,7 @@ export class HubClient {
     sessionId: string,
     req: StartRunRequest,
   ): Promise<StartRunResponse> {
-    if (this.demoMode) return this.demo.startRun(agentId, sessionId, req);
+    if (this.demoMode) return (await this.getDemo()).startRun(agentId, sessionId, req);
     return this.requestJson<StartRunResponse>(
       'POST',
       `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/runs`,
@@ -347,7 +353,7 @@ export class HubClient {
   // ── Runs & SSE Streaming ───────────────────────────────────────────────────
 
   async getRun(runId: string): Promise<RunStatus> {
-    if (this.demoMode) return this.demo.getRun(runId);
+    if (this.demoMode) return (await this.getDemo()).getRun(runId);
     return this.requestJson<RunStatus>('GET', `/api/runs/${encodeURIComponent(runId)}`);
   }
 
@@ -357,7 +363,7 @@ export class HubClient {
     options: StreamRunOptions = {},
   ): Promise<void> {
     if (this.demoMode) {
-      await this.demo.streamRunEvents(runId, onEvent, options.signal);
+      await (await this.getDemo()).streamRunEvents(runId, onEvent, options.signal);
       return;
     }
     const authHeaders = await this.buildAuthHeaders(false);
@@ -393,7 +399,7 @@ export class HubClient {
     requestId: string,
     choice: ApprovalChoice,
   ): Promise<ApprovalDecisionResponse> {
-    if (this.demoMode) return this.demo.submitApproval(runId, requestId, choice);
+    if (this.demoMode) return (await this.getDemo()).submitApproval(runId, requestId, choice);
     return this.requestJson<ApprovalDecisionResponse>(
       'POST',
       `/api/runs/${encodeURIComponent(runId)}/approval`,
@@ -402,7 +408,7 @@ export class HubClient {
   }
 
   async stopRun(runId: string): Promise<StopRunResponse> {
-    if (this.demoMode) return this.demo.stopRun(runId);
+    if (this.demoMode) return (await this.getDemo()).stopRun(runId);
     return this.requestJson<StopRunResponse>(
       'POST',
       `/api/runs/${encodeURIComponent(runId)}/stop`,
@@ -420,7 +426,7 @@ export class HubClient {
     const resolvedName =
       filename || (typeof File !== 'undefined' && file instanceof File ? file.name : 'upload.bin');
     if (this.demoMode) {
-      return this.demo.uploadFileChunked(agentId, file, resolvedName, options);
+      return (await this.getDemo()).uploadFileChunked(agentId, file, resolvedName, options);
     }
     return uploadFileChunked({
       baseUrl: this.baseUrl,
@@ -444,7 +450,7 @@ export class HubClient {
     filename = 'voice.webm',
     agentId?: string,
   ): Promise<VoiceTranscribeResponse> {
-    if (this.demoMode) return this.demo.transcribeVoice();
+    if (this.demoMode) return (await this.getDemo()).transcribeVoice();
     const form = new FormData();
     form.append('file', audioBlob, filename);
     if (agentId) {
@@ -475,7 +481,7 @@ export class HubClient {
   // ── Handoffs (Manual + 4-Phase Auto-Resume SSE) ────────────────────────────
 
   async createHandoff(agentId: string, sessionId: string): Promise<HandoffRecord> {
-    if (this.demoMode) return this.demo.createHandoff(agentId, sessionId);
+    if (this.demoMode) return (await this.getDemo()).createHandoff(agentId, sessionId);
     return this.requestJson<HandoffRecord>(
       'POST',
       `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/handoff`,
@@ -490,7 +496,7 @@ export class HubClient {
     signal?: AbortSignal,
   ): Promise<HandoffPhaseEvent | null> {
     if (this.demoMode) {
-      return this.demo.autoResumeHandoff(agentId, sessionId, onPhase);
+      return (await this.getDemo()).autoResumeHandoff(agentId, sessionId, onPhase);
     }
     const authHeaders = await this.buildAuthHeaders(true);
     let finalEvent: HandoffPhaseEvent | null = null;
@@ -523,7 +529,7 @@ export class HubClient {
   }
 
   async listHandoffs(agentId: string, limit = 50): Promise<HandoffRecord[]> {
-    if (this.demoMode) return this.demo.listHandoffs(agentId, limit);
+    if (this.demoMode) return (await this.getDemo()).listHandoffs(agentId, limit);
     const res = await this.requestJson<{ handoffs: HandoffRecord[] }>(
       'GET',
       `/api/agents/${encodeURIComponent(agentId)}/handoffs?limit=${encodeURIComponent(String(limit))}`,
@@ -532,12 +538,12 @@ export class HubClient {
   }
 
   async getHandoff(handoffId: string): Promise<HandoffRecord> {
-    if (this.demoMode) return this.demo.getHandoff(handoffId);
+    if (this.demoMode) return (await this.getDemo()).getHandoff(handoffId);
     return this.requestJson<HandoffRecord>('GET', `/api/handoffs/${encodeURIComponent(handoffId)}`);
   }
 
   async updateHandoff(handoffId: string, markdown: string): Promise<HandoffRecord> {
-    if (this.demoMode) return this.demo.updateHandoff(handoffId, markdown);
+    if (this.demoMode) return (await this.getDemo()).updateHandoff(handoffId, markdown);
     return this.requestJson<HandoffRecord>(
       'PUT',
       `/api/handoffs/${encodeURIComponent(handoffId)}`,
@@ -548,12 +554,12 @@ export class HubClient {
   // ── Ops Telemetry, 4-Layer Crons, Briefing Inbox & Push ───────────────────
 
   async getVpsMetrics(): Promise<VpsMetricsSnapshot> {
-    if (this.demoMode) return this.demo.getVpsMetrics();
+    if (this.demoMode) return (await this.getDemo()).getVpsMetrics();
     return this.requestJson<VpsMetricsSnapshot>('GET', '/api/ops/metrics');
   }
 
   async getVpsMetricsHistory(hours = 24): Promise<VpsMetricsHistoryResponse> {
-    if (this.demoMode) return this.demo.getVpsMetricsHistory(hours);
+    if (this.demoMode) return (await this.getDemo()).getVpsMetricsHistory(hours);
     return this.requestJson<VpsMetricsHistoryResponse>(
       'GET',
       `/api/ops/metrics/history?hours=${encodeURIComponent(String(hours))}`,
@@ -561,7 +567,7 @@ export class HubClient {
   }
 
   async restartAgent(agentId: string): Promise<AgentRestartResponse> {
-    if (this.demoMode) return this.demo.restartAgent(agentId);
+    if (this.demoMode) return (await this.getDemo()).restartAgent(agentId);
     return this.requestJson<AgentRestartResponse>(
       'POST',
       `/api/ops/agents/${encodeURIComponent(agentId)}/restart`,
@@ -569,7 +575,7 @@ export class HubClient {
   }
 
   async getCrons(filters?: { layer?: CronLayer; owner?: string }): Promise<CronListResponse> {
-    if (this.demoMode) return this.demo.getCrons(filters);
+    if (this.demoMode) return (await this.getDemo()).getCrons(filters);
     const params = new URLSearchParams();
     if (filters?.layer) params.set('layer', filters.layer);
     if (filters?.owner) params.set('owner', filters.owner);
@@ -578,7 +584,7 @@ export class HubClient {
   }
 
   async getCronOutput(jobUid: string): Promise<CronJobOutput> {
-    if (this.demoMode) return this.demo.getCronOutput(jobUid);
+    if (this.demoMode) return (await this.getDemo()).getCronOutput(jobUid);
     return this.requestJson<CronJobOutput>(
       'GET',
       `/api/crons/${encodeURIComponent(jobUid)}/output`,
@@ -590,7 +596,7 @@ export class HubClient {
     jobId: string,
     action: CronAction,
   ): Promise<Record<string, unknown>> {
-    if (this.demoMode) return this.demo.controlHermesCron(agentId, jobId, action);
+    if (this.demoMode) return (await this.getDemo()).controlHermesCron(agentId, jobId, action);
     return this.requestJson<Record<string, unknown>>(
       'POST',
       `/api/crons/hermes/${encodeURIComponent(agentId)}/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`,
@@ -603,7 +609,7 @@ export class HubClient {
     limit?: number;
     offset?: number;
   }): Promise<InboxListResponse> {
-    if (this.demoMode) return this.demo.getInbox(filters);
+    if (this.demoMode) return (await this.getDemo()).getInbox(filters);
     const params = new URLSearchParams();
     if (filters?.unreadOnly) params.set('unread_only', 'true');
     if (filters?.severity) params.set('severity', filters.severity);
@@ -614,7 +620,7 @@ export class HubClient {
   }
 
   async markInboxRead(itemId: number): Promise<InboxItem> {
-    if (this.demoMode) return this.demo.markInboxRead(itemId);
+    if (this.demoMode) return (await this.getDemo()).markInboxRead(itemId);
     return this.requestJson<InboxItem>(
       'POST',
       `/api/inbox/${encodeURIComponent(String(itemId))}/read`,
@@ -622,7 +628,7 @@ export class HubClient {
   }
 
   async getVapidPublicKey(): Promise<VapidPublicKeyResponse> {
-    if (this.demoMode) return this.demo.getVapidPublicKey();
+    if (this.demoMode) return (await this.getDemo()).getVapidPublicKey();
     return this.requestJson<VapidPublicKeyResponse>('GET', '/api/push/vapid-public-key');
   }
 

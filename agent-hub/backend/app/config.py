@@ -40,6 +40,8 @@ class Settings:
     opencode_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_api_key: str = ""
+    whisper_cpp_bin: Path = Path("/opt/whisper-cpp/whisper-cli")
+    whisper_cpp_model: Path = Path("/opt/whisper-cpp/models/ggml-base.en.bin")
     internal_alert_token: str = ""
     vapid_private_key: str = ""
     vapid_public_key: str = ""
@@ -63,6 +65,8 @@ class Settings:
     def __post_init__(self) -> None:
         self.db_path = Path(self.db_path)
         self.upload_dir = Path(self.upload_dir)
+        self.whisper_cpp_bin = Path(self.whisper_cpp_bin)
+        self.whisper_cpp_model = Path(self.whisper_cpp_model)
         self.allowed_origins = tuple(self.allowed_origins)
         self.trusted_proxy_ips = tuple(self.trusted_proxy_ips)
         self.bind_hosts = tuple(self.bind_hosts)
@@ -107,6 +111,15 @@ class Settings:
                 "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
             ),
             openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", ""),
+            whisper_cpp_bin=Path(
+                os.environ.get("AGENT_HUB_WHISPER_BIN", "/opt/whisper-cpp/whisper-cli")
+            ),
+            whisper_cpp_model=Path(
+                os.environ.get(
+                    "AGENT_HUB_WHISPER_MODEL",
+                    "/opt/whisper-cpp/models/ggml-base.en.bin",
+                )
+            ),
             internal_alert_token=os.environ.get("AGENT_HUB_INTERNAL_TOKEN", ""),
             vapid_private_key=os.environ.get("AGENT_HUB_VAPID_PRIVATE_KEY", ""),
             vapid_public_key=os.environ.get("AGENT_HUB_VAPID_PUBLIC_KEY", ""),
